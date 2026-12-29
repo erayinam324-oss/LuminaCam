@@ -31,8 +31,8 @@ final class StudioController: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        camera.onFormatChanged = { [weak self] w, h, fps, bitrate in
-            self?.encoder.configure(width: w, height: h, fps: fps, bitrateMbps: bitrate)
+        camera.onFormatChanged = { [weak self] w, h, fps, bitrate, codec in
+            self?.encoder.configure(width: w, height: h, fps: fps, bitrateMbps: bitrate, codec: codec)
         }
 
         camera.onPixelBuffer = { [weak self] pb, pts in
@@ -43,8 +43,12 @@ final class StudioController: ObservableObject {
             }
         }
 
-        encoder.onEncodedFrame = { [weak self] data, isKeyframe in
-            self?.server.broadcastVideoFrame(data, isKeyframe: isKeyframe)
+        encoder.onEncodedFrame = { [weak self] data, isKeyframe, frameType in
+            self?.server.broadcastVideoFrame(data, isKeyframe: isKeyframe, frameType: frameType)
+        }
+
+        server.onRequestKeyframe = { [weak self] in
+            self?.encoder.requestKeyframe()
         }
 
         server.onClientConnected = { [weak self] in
@@ -306,7 +310,7 @@ struct ContentView: View {
             .cornerRadius(20)
 
             // Video format pill
-            Text("\(studio.camera.currentWidth)×\(studio.camera.currentHeight) • \(Int(round(studio.camera.actualFps))) FPS • \(Int(studio.camera.settings.bitrateMbps)) Mbps")
+            Text("\(studio.camera.settings.codec.uppercased()) • \(studio.camera.currentWidth)×\(studio.camera.currentHeight) • \(Int(round(studio.camera.actualFps))) FPS • \(Int(studio.camera.settings.bitrateMbps)) Mbps")
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)

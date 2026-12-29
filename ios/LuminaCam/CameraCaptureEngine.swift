@@ -47,7 +47,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
 
     // Frame callback to VideoToolbox encoder
     var onPixelBuffer: ((CVPixelBuffer, CMTime) -> Void)?
-    var onFormatChanged: ((Int, Int, Int, Double) -> Void)?
+    var onFormatChanged: ((Int, Int, Int, Double, String) -> Void)?
 
     // FPS measurement
     private var frameCounter: Int = 0
@@ -117,6 +117,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
         let needsEncoderUpdate = oldSettings.bitrateMbps != newSettings.bitrateMbps
             || oldSettings.fps != newSettings.fps
             || oldSettings.resolution != newSettings.resolution
+            || oldSettings.codec != newSettings.codec
 
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
@@ -126,7 +127,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.applyLiveDeviceControls(newSettings)
             }
             if needsEncoderUpdate {
-                self.onFormatChanged?(self.currentWidth, self.currentHeight, newSettings.fps, newSettings.bitrateMbps)
+                self.onFormatChanged?(self.currentWidth, self.currentHeight, newSettings.fps, newSettings.bitrateMbps, newSettings.codec)
             }
         }
     }
@@ -227,10 +228,10 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
             return
         }
 
-        // Configure video output
+        // Configure video output in native zero-copy YUV420 full-range (2.7x less bandwidth than BGRA -> locked 4K60!)
         if !session.outputs.contains(videoOutput) {
             videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
             ]
             videoOutput.alwaysDiscardsLateVideoFrames = true
             videoOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
@@ -324,7 +325,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
         updateCapabilities(for: targetDevice)
         applyLiveDeviceControls(cfg)
 
-        onFormatChanged?(currentWidth, currentHeight, Int(chosenFps), cfg.bitrateMbps)
+        onFormatChanged?(currentWidth, currentHeight, Int(chosenFps), cfg.bitrateMbps, cfg.codec)
     }
 
     private func updateCapabilities(for device: AVCaptureDevice) {

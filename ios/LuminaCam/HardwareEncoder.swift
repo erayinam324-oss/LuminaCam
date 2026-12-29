@@ -10,21 +10,24 @@ final class HardwareEncoder {
     private var width: Int32 = 1920
     private var height: Int32 = 1080
     private var fps: Int = 60
-    private var bitrateMbps: Double = 28.0
+    private var bitrateMbps: Double = 18.0
+    private var codecName: String = "hevc" // "hevc" or "h264"
     private var forceNextKeyframe: Bool = true
 
     // Annex-B start code
     static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-    var onEncodedFrame: ((Data, Bool) -> Void)?
+    // (annexBData, isKeyframe, frameTypeByte)
+    var onEncodedFrame: ((Data, Bool, UInt8) -> Void)?
 
-    func configure(width: Int, height: Int, fps: Int, bitrateMbps: Double) {
+    func configure(width: Int, height: Int, fps: Int, bitrateMbps: Double, codec: String = "hevc") {
         encodeQueue.async { [weak self] in
             guard let self = self else { return }
             self.width = Int32(max(320, width))
             self.height = Int32(max(240, height))
             self.fps = max(15, min(60, fps))
             self.bitrateMbps = max(4.0, min(60.0, bitrateMbps))
+            self.codecName = (codec == "h264") ? "h264" : "hevc"
             self.recreateSessionLocked()
         }
     }
@@ -83,12 +86,15 @@ final class HardwareEncoder {
     private func recreateSessionLocked() {
         invalidateSessionLocked()
 
+        let useHEVC = (codecName == "hevc")
+        let codecType: CMVideoCodecType = useHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+
         var sessionOut: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
+        var status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
             height: height,
-            codecType: kCMVideoCodecType_H264,
+            codecType: codecType,
             encoderSpecification: nil,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
@@ -97,23 +103,45 @@ final class HardwareEncoder {
             compressionSessionOut: &sessionOut
         )
 
+        // Graceful fallback to H.264 if HEVC session fails on an older device
+        if (status != noErr || sessionOut == nil) && useHEVC {
+            codecName = "h264"
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: width,
+                height: height,
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: vtCompressionOutputCallback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
+                compressionSessionOut: &sessionOut
+            )
+        }
+
         guard status == noErr, let session = sessionOut else {
             print("VTCompressionSessionCreate failed: \(status)")
             return
         }
 
         let bitrateBps = Int(bitrateMbps * 1_000_000.0)
-        let bytesPerSecondLimit = Int(Double(bitrateBps) / 8.0 * 1.35)
+        let bytesPerSecondLimit = Int(Double(bitrateBps) / 8.0 * 1.25)
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecondLimit), NSNumber(value: 1)] as CFArray)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
+
+        if codecName == "hevc" {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        }
 
         VTCompressionSessionPrepareToEncodeFrames(session)
         compressionSession = session
@@ -130,33 +158,62 @@ final class HardwareEncoder {
             isKeyframe = !notSync
         }
 
+        let isHEVC = (codecName == "hevc")
+        let frameTypeByte: UInt8 = isHEVC ? StreamFrameHeader.typeHEVC : StreamFrameHeader.typeH264
         var annexB = Data()
 
-        // Prepend SPS + PPS on every keyframe so late-joining PC/OBS locks on immediately
+        // Prepend parameter sets (VPS+SPS+PPS for HEVC, SPS+PPS for H.264) on every keyframe
         if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
             var paramCount: Int = 0
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                formatDesc,
-                parameterSetIndex: 0,
-                parameterSetPointerOut: nil,
-                parameterSetSizeOut: nil,
-                parameterSetCountOut: &paramCount,
-                nalUnitHeaderLengthOut: nil
-            )
-            for idx in 0..<paramCount {
-                var ptr: UnsafePointer<UInt8>?
-                var size: Int = 0
-                let res = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            if isHEVC {
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                     formatDesc,
-                    parameterSetIndex: idx,
-                    parameterSetPointerOut: &ptr,
-                    parameterSetSizeOut: &size,
-                    parameterSetCountOut: nil,
+                    parameterSetIndex: 0,
+                    parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil,
+                    parameterSetCountOut: &paramCount,
                     nalUnitHeaderLengthOut: nil
                 )
-                if res == noErr, let p = ptr, size > 0 {
-                    annexB.append(contentsOf: HardwareEncoder.startCode)
-                    annexB.append(p, count: size)
+                for idx in 0..<paramCount {
+                    var ptr: UnsafePointer<UInt8>?
+                    var size: Int = 0
+                    let res = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                        formatDesc,
+                        parameterSetIndex: idx,
+                        parameterSetPointerOut: &ptr,
+                        parameterSetSizeOut: &size,
+                        parameterSetCountOut: nil,
+                        nalUnitHeaderLengthOut: nil
+                    )
+                    if res == noErr, let p = ptr, size > 0 {
+                        annexB.append(contentsOf: HardwareEncoder.startCode)
+                        annexB.append(p, count: size)
+                    }
+                }
+            } else {
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    formatDesc,
+                    parameterSetIndex: 0,
+                    parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil,
+                    parameterSetCountOut: &paramCount,
+                    nalUnitHeaderLengthOut: nil
+                )
+                for idx in 0..<paramCount {
+                    var ptr: UnsafePointer<UInt8>?
+                    var size: Int = 0
+                    let res = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        formatDesc,
+                        parameterSetIndex: idx,
+                        parameterSetPointerOut: &ptr,
+                        parameterSetSizeOut: &size,
+                        parameterSetCountOut: nil,
+                        nalUnitHeaderLengthOut: nil
+                    )
+                    if res == noErr, let p = ptr, size > 0 {
+                        annexB.append(contentsOf: HardwareEncoder.startCode)
+                        annexB.append(p, count: size)
+                    }
                 }
             }
         }
@@ -189,7 +246,7 @@ final class HardwareEncoder {
         }
 
         if !annexB.isEmpty {
-            onEncodedFrame?(annexB, isKeyframe)
+            onEncodedFrame?(annexB, isKeyframe, frameTypeByte)
         }
     }
 }

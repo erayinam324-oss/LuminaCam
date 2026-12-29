@@ -19,6 +19,7 @@ final class StreamServer: ObservableObject {
         let id = UUID()
         let connection: NWConnection
         var inFlight: Int = 0
+        var needsKeyframe: Bool = true
         init(connection: NWConnection) { self.connection = connection }
     }
 
@@ -34,6 +35,7 @@ final class StreamServer: ObservableObject {
 
     var onClientConnected: (() -> Void)?
     var onControlCommand: ((ControlCommand) -> Void)?
+    var onRequestKeyframe: (() -> Void)?
 
     func start() {
         networkQueue.async { [weak self] in
@@ -173,17 +175,27 @@ final class StreamServer: ObservableObject {
         }
     }
 
-    func broadcastVideoFrame(_ h264Data: Data, isKeyframe: Bool) {
+    func broadcastVideoFrame(_ encodedData: Data, isKeyframe: Bool, frameType: UInt8) {
         networkQueue.async { [weak self] in
             guard let self = self, !self.videoClients.isEmpty else { return }
-            let packet = StreamFrameHeader.pack(type: StreamFrameHeader.typeH264, isKeyframe: isKeyframe, payload: h264Data)
+            let packet = StreamFrameHeader.pack(type: frameType, isKeyframe: isKeyframe, payload: encodedData)
 
             for client in self.videoClients.values {
-                // Prevent latency buildup: drop non-keyframes if socket already has 3 frames queued
-                if !isKeyframe && client.inFlight >= 3 {
+                // Zero-ghosting rule: if a client ever dropped a frame, NEVER send P-frames until a clean IDR keyframe arrives
+                if client.needsKeyframe {
+                    if !isKeyframe {
+                        continue
+                    }
+                    client.needsKeyframe = false
+                }
+                if !isKeyframe && client.inFlight >= 6 {
+                    client.needsKeyframe = true
+                    self.onRequestKeyframe?()
                     continue
                 }
-                if client.inFlight >= 6 {
+                if client.inFlight >= 10 {
+                    client.needsKeyframe = true
+                    self.onRequestKeyframe?()
                     continue
                 }
                 client.inFlight += 1

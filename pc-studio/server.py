@@ -36,9 +36,10 @@ MAGIC = b"LCAM"
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "lensId": "",
+    "codec": "hevc",
     "resolution": "1080p",
     "fps": 60,
-    "bitrateMbps": 28.0,
+    "bitrateMbps": 18.0,
     "zoom": 1.0,
     "mirror": False,
     "flipVertical": False,
@@ -66,7 +67,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "stealthMode": False,
     "showGrid": False,
     "pcDenoise": "light",
-    "pcSharpen": "medium",
+    "pcSharpen": "off",
 }
 
 
@@ -157,6 +158,7 @@ class LuminaStudioCore:
         self.pc_bitrate_mbps = 0.0
         self.decoded_width = 0
         self.decoded_height = 0
+        self.active_codec = "h264"
 
         self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.telemetry: Dict[str, Any] = {}
@@ -202,6 +204,7 @@ class LuminaStudioCore:
             "pcBitrateMbps": round(self.pc_bitrate_mbps, 2),
             "decodedWidth": self.decoded_width,
             "decodedHeight": self.decoded_height,
+            "activeCodec": self.active_codec,
             "usbBridgeActive": self.usb_bridge.active,
             "usbBridgeError": self.usb_bridge.last_error,
             "settings": self.settings,
@@ -562,20 +565,21 @@ class LuminaStudioCore:
                         payload = self._recv_exact(s, payload_len)
                         if payload is None:
                             break
-                        if ftype != 0x01:
+                        if ftype not in (0x01, 0x03):
                             continue
                         is_keyframe = bool(flags & 0x01)
+                        frame_codec = "hevc" if ftype == 0x03 else "h264"
                         with q_cond:
                             # Allow normal 5 GHz Wi-Fi A-MPDU bursts without false flushing; flush only if >15 frames (~250ms) backed up
                             if len(packet_q) >= 15:
                                 if is_keyframe:
                                     packet_q.clear()
-                                    packet_q.append((payload, True))
+                                    packet_q.append((payload, True, frame_codec))
                                 else:
                                     packet_q.clear()
-                                    packet_q.append((None, False))  # sentinel: drop until next clean IDR keyframe
+                                    packet_q.append((None, False, frame_codec))  # sentinel: drop until next clean IDR keyframe
                             else:
-                                packet_q.append((payload, is_keyframe))
+                                packet_q.append((payload, is_keyframe, frame_codec))
                             q_cond.notify()
                 finally:
                     reader_stop.set()
@@ -595,11 +599,16 @@ class LuminaStudioCore:
                 self.status_message = f"Canlı akış aktif ({self.connection_mode.upper()} • {self.target_host})"
                 self.notify_ui()
 
-                codec = av.CodecContext.create("h264", "r")
-                codec.thread_type = "AUTO"
-                codec.thread_count = 6
-                codec.flags |= av.codec.context.Flags.low_delay
-                codec.flags2 |= av.codec.context.Flags2.fast
+                def _make_decoder(cname: str) -> Any:
+                    c = av.CodecContext.create(cname, "r")
+                    c.thread_type = "AUTO"
+                    c.thread_count = 6
+                    c.flags |= av.codec.context.Flags.low_delay
+                    c.flags2 |= av.codec.context.Flags2.fast
+                    return c
+
+                current_codec_name = "hevc"
+                codec = _make_decoder(current_codec_name)
 
                 reader_thread = threading.Thread(target=_reader_worker, args=(sock,), daemon=True)
                 reader_thread.start()
@@ -616,7 +625,15 @@ class LuminaStudioCore:
                             q_cond.wait(timeout=0.5)
                         if not packet_q:
                             continue
-                        payload, is_keyframe = packet_q.popleft()
+                        payload, is_keyframe, frame_codec = packet_q.popleft()
+
+                    if frame_codec != current_codec_name:
+                        current_codec_name = frame_codec
+                        self.active_codec = frame_codec
+                        codec = _make_decoder(current_codec_name)
+                        wait_for_keyframe = True
+                        self.send_control({"action": "request_keyframe"})
+                        self.notify_ui()
 
                     if payload is None:
                         # Queue was flushed due to burst; wait for a clean IDR keyframe to prevent ghosting

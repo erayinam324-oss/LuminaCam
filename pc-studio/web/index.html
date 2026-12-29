@@ -234,6 +234,13 @@
             </select>
           </div>
           <div class="row">
+            <label>Kodek</label>
+            <div class="pill-group" id="codecPills">
+              <button class="pill active" data-val="hevc" onclick="setCodec('hevc')">HEVC (H.265)</button>
+              <button class="pill" data-val="h264" onclick="setCodec('h264')">H.264</button>
+            </div>
+          </div>
+          <div class="row">
             <label>Çözünürlük</label>
             <div class="pill-group" id="resPills">
               <button class="pill" data-val="720p" onclick="setRes('720p')">720p</button>
@@ -389,9 +396,9 @@
           <div class="row">
             <label>Keskinlik (CAS)</label>
             <div class="pill-group" id="sharpenPills">
-              <button class="pill" data-val="off" onclick="setSharpen('off')">Kapalı</button>
+              <button class="pill active" data-val="off" onclick="setSharpen('off')">Kapalı</button>
               <button class="pill" data-val="light" onclick="setSharpen('light')">Hafif</button>
-              <button class="pill active" data-val="medium" onclick="setSharpen('medium')">Orta</button>
+              <button class="pill" data-val="medium" onclick="setSharpen('medium')">Orta</button>
               <button class="pill" data-val="strong" onclick="setSharpen('strong')">Güçlü</button>
             </div>
           </div>
@@ -584,6 +591,14 @@ function setPillActive(containerId, val) {
   });
 }
 
+function setCodec(val) {
+  setPillActive('codecPills', val);
+  const patch = { codec: val };
+  if (val === 'hevc' && (state.settings.bitrateMbps || 24) > 22) {
+    patch.bitrateMbps = 18;
+  }
+  pushSetting(patch);
+}
 function setRes(val) {
   setPillActive('resPills', val);
   const patch = { resolution: val };
@@ -662,6 +677,7 @@ function syncUI(data) {
   }
 
   const s = data.settings || {};
+  setPillActive('codecPills', s.codec || data.activeCodec || 'hevc');
   setPillActive('resPills', s.resolution || '1080p');
   setPillActive('fpsPills', s.fps || 60);
   setPillActive('rotPills', s.rotation || 0);

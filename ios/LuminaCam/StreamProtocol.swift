@@ -24,9 +24,10 @@ struct CameraCapabilities: Codable, Equatable {
 struct CameraSettings: Codable, Equatable {
     // Format & Transport
     var lensId: String = ""
+    var codec: String = "hevc"       // "hevc" (H.265) or "h264"
     var resolution: String = "1080p" // "720p", "1080p", "4k"
     var fps: Int = 60                // 30, 60
-    var bitrateMbps: Double = 28.0   // 4.0 - 60.0 (High-bitrate Studio quality)
+    var bitrateMbps: Double = 18.0   // 4.0 - 60.0 (HEVC needs ~half of H.264!)
 
     // Framing
     var zoom: Double = 1.0
@@ -105,6 +106,7 @@ enum StreamFrameHeader {
     static let magic: [UInt8] = [0x4C, 0x43, 0x41, 0x4D] // "LCAM"
     static let typeH264: UInt8 = 0x01
     static let typeHeartbeat: UInt8 = 0x02
+    static let typeHEVC: UInt8 = 0x03
 
     static func pack(type: UInt8, isKeyframe: Bool, payload: Data) -> Data {
         var header = Data(capacity: 12 + payload.count)
