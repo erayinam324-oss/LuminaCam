@@ -5,6 +5,7 @@ import UIKit
 final class StreamServer: ObservableObject {
     static let videoPort: UInt16 = 47470
     static let controlPort: UInt16 = 47471
+    static let obsTsPort: UInt16 = 47472
 
     @Published var videoClientCount: Int = 0
     @Published var controlClientCount: Int = 0
@@ -14,12 +15,159 @@ final class StreamServer: ObservableObject {
     private let networkQueue = DispatchQueue(label: "com.luminacam.network", qos: .userInteractive)
     private var videoListener: NWListener?
     private var controlListener: NWListener?
+    private var obsTsListener: NWListener?
+
+    private struct MiniTSMuxer {
+        private var ccPat: UInt8 = 0
+        private var ccPmt: UInt8 = 0
+        private var ccVid: UInt8 = 0
+
+        private static func crc32MPEG(_ data: [UInt8]) -> UInt32 {
+            var crc: UInt32 = 0xFFFFFFFF
+            for b in data {
+                crc ^= UInt32(b) << 24
+                for _ in 0..<8 {
+                    if (crc & 0x80000000) != 0 {
+                        crc = (crc << 1) ^ 0x04C11DB7
+                    } else {
+                        crc <<= 1
+                    }
+                }
+            }
+            return crc
+        }
+
+        private mutating func makePsiPacket(pid: UInt16, section: [UInt8], cc: inout UInt8) -> [UInt8] {
+            let cur = cc
+            cc = (cc + 1) & 0x0F
+            var pkt = [UInt8](repeating: 0xFF, count: 188)
+            pkt[0] = 0x47
+            pkt[1] = 0x40 | UInt8((pid >> 8) & 0x1F)
+            pkt[2] = UInt8(pid & 0xFF)
+            pkt[3] = 0x10 | cur
+            pkt[4] = 0x00 // pointer_field
+            for i in 0..<section.count {
+                pkt[5 + i] = section[i]
+            }
+            let crc = Self.crc32MPEG(section)
+            let cOff = 5 + section.count
+            pkt[cOff] = UInt8((crc >> 24) & 0xFF)
+            pkt[cOff + 1] = UInt8((crc >> 16) & 0xFF)
+            pkt[cOff + 2] = UInt8((crc >> 8) & 0xFF)
+            pkt[cOff + 3] = UInt8(crc & 0xFF)
+            return pkt
+        }
+
+        mutating func muxFrame(annexB: Data, pts90k: UInt64, isKeyframe: Bool, isHEVC: Bool) -> Data {
+            var out = Data()
+            out.reserveCapacity(annexB.count + (annexB.count / 180 + 4) * 188)
+
+            if isKeyframe {
+                let pat: [UInt8] = [0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00]
+                let stype: UInt8 = isHEVC ? 0x24 : 0x1B
+                let pmt: [UInt8] = [
+                    0x02, 0xB0, 18, 0x00, 0x01, 0xC1, 0x00, 0x00,
+                    0xE1, 0x00, 0xF0, 0x00,
+                    stype, 0xE1, 0x00, 0xF0, 0x00
+                ]
+                out.append(contentsOf: makePsiPacket(pid: 0x0000, section: pat, cc: &ccPat))
+                out.append(contentsOf: makePsiPacket(pid: 0x1000, section: pmt, cc: &ccPmt))
+            }
+
+            let p = pts90k & 0x1FFFFFFFF
+            let pesHeader: [UInt8] = [
+                0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05,
+                UInt8(0x21 | (((p >> 30) & 0x07) << 1)),
+                UInt8((p >> 22) & 0xFF),
+                UInt8(0x01 | (((p >> 15) & 0x7F) << 1)),
+                UInt8((p >> 7) & 0xFF),
+                UInt8(0x01 | ((p & 0x7F) << 1))
+            ]
+
+            var pes = Data(capacity: pesHeader.count + annexB.count)
+            pes.append(contentsOf: pesHeader)
+            pes.append(annexB)
+
+            let total = pes.count
+            var off = 0
+            var first = true
+
+            pes.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                while off < total {
+                    let curCC = ccVid
+                    ccVid = (ccVid + 1) & 0x0F
+                    let pusi: UInt8 = first ? 0x40 : 0x00
+                    let rem = total - off
+
+                    var pkt = [UInt8](repeating: 0xFF, count: 188)
+                    pkt[0] = 0x47
+                    pkt[1] = pusi | 0x01
+                    pkt[2] = 0x00
+
+                    if first && isKeyframe {
+                        let afBaseLen = 8
+                        let maxPay = 184 - afBaseLen
+                        let take = min(rem, maxPay)
+                        let pad = maxPay - take
+                        pkt[3] = 0x30 | curCC
+                        pkt[4] = UInt8(7 + pad)
+                        pkt[5] = 0x50 // random_access_indicator + PCR_flag
+                        pkt[6] = UInt8((p >> 25) & 0xFF)
+                        pkt[7] = UInt8((p >> 17) & 0xFF)
+                        pkt[8] = UInt8((p >> 9) & 0xFF)
+                        pkt[9] = UInt8((p >> 1) & 0xFF)
+                        pkt[10] = UInt8(((p & 1) << 7) | 0x7E)
+                        pkt[11] = 0x00
+                        let payStart = 4 + afBaseLen + pad
+                        for i in 0..<take {
+                            pkt[payStart + i] = base[off + i]
+                        }
+                        off += take
+                    } else if rem >= 184 {
+                        pkt[3] = 0x10 | curCC
+                        for i in 0..<184 {
+                            pkt[4 + i] = base[off + i]
+                        }
+                        off += 184
+                    } else {
+                        let pad = 184 - rem
+                        pkt[3] = 0x30 | curCC
+                        if pad == 1 {
+                            pkt[4] = 0
+                        } else {
+                            pkt[4] = UInt8(pad - 1)
+                            pkt[5] = 0x00
+                        }
+                        let payStart = 4 + pad
+                        for i in 0..<rem {
+                            pkt[payStart + i] = base[off + i]
+                        }
+                        off += rem
+                    }
+                    out.append(contentsOf: pkt)
+                    first = false
+                }
+            }
+            return out
+        }
+    }
 
     private final class VideoClient {
         let id = UUID()
         let connection: NWConnection
         var inFlight: Int = 0
         var needsKeyframe: Bool = true
+        init(connection: NWConnection) { self.connection = connection }
+    }
+
+    private final class ObsTsClient {
+        let id = UUID()
+        let connection: NWConnection
+        var inFlight: Int = 0
+        var needsKeyframe: Bool = true
+        var startTime: CFAbsoluteTime = 0
+        var muxer = MiniTSMuxer()
         init(connection: NWConnection) { self.connection = connection }
     }
 
@@ -31,6 +179,7 @@ final class StreamServer: ObservableObject {
     }
 
     private var videoClients: [UUID: VideoClient] = [:]
+    private var obsTsClients: [UUID: ObsTsClient] = [:]
     private var controlClients: [UUID: ControlClient] = [:]
 
     var onClientConnected: (() -> Void)?
@@ -42,6 +191,7 @@ final class StreamServer: ObservableObject {
             guard let self = self else { return }
             self.startVideoListenerLocked()
             self.startControlListenerLocked()
+            self.startObsTsListenerLocked()
             let ip = Self.getWiFiIPAddress() ?? "USB / Yerel Ağ"
             DispatchQueue.main.async {
                 self.localIPAddress = ip
@@ -55,11 +205,15 @@ final class StreamServer: ObservableObject {
             guard let self = self else { return }
             self.videoListener?.cancel()
             self.controlListener?.cancel()
+            self.obsTsListener?.cancel()
             self.videoListener = nil
             self.controlListener = nil
+            self.obsTsListener = nil
             self.videoClients.values.forEach { $0.connection.cancel() }
+            self.obsTsClients.values.forEach { $0.connection.cancel() }
             self.controlClients.values.forEach { $0.connection.cancel() }
             self.videoClients.removeAll()
+            self.obsTsClients.removeAll()
             self.controlClients.removeAll()
             DispatchQueue.main.async {
                 self.videoClientCount = 0
@@ -107,6 +261,43 @@ final class StreamServer: ObservableObject {
         }
         listener.start(queue: networkQueue)
         controlListener = listener
+    }
+
+    private func startObsTsListenerLocked() {
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        params.allowLocalEndpointReuse = true
+
+        guard let port = NWEndpoint.Port(rawValue: Self.obsTsPort),
+              let listener = try? NWListener(using: params, on: port) else { return }
+
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.acceptObsTsClient(conn)
+        }
+        listener.start(queue: networkQueue)
+        obsTsListener = listener
+    }
+
+    private func acceptObsTsClient(_ conn: NWConnection) {
+        let client = ObsTsClient(connection: conn)
+        obsTsClients[client.id] = client
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                self.updateCounts()
+                self.onRequestKeyframe?()
+            case .failed, .cancelled:
+                self.obsTsClients.removeValue(forKey: client.id)
+                self.updateCounts()
+            default:
+                break
+            }
+        }
+        conn.start(queue: networkQueue)
+        updateCounts()
     }
 
     private func acceptVideoClient(_ conn: NWConnection) {
@@ -177,7 +368,10 @@ final class StreamServer: ObservableObject {
 
     func broadcastPreframedPacket(_ packet: Data, isKeyframe: Bool) {
         networkQueue.async { [weak self] in
-            guard let self = self, !self.videoClients.isEmpty else { return }
+            guard let self = self else { return }
+            let hasStudio = !self.videoClients.isEmpty
+            let hasObs = !self.obsTsClients.isEmpty
+            guard hasStudio || hasObs else { return }
 
             for client in self.videoClients.values {
                 // Zero-ghosting rule: if a client ever dropped a frame, NEVER send P-frames until a clean IDR keyframe arrives
@@ -207,6 +401,42 @@ final class StreamServer: ObservableObject {
                     }
                 })
             }
+
+            if hasObs && packet.count > 12 {
+                let isHEVC = (packet[4] == 0x03)
+                let annexB = packet.subdata(in: 12..<packet.count)
+                let now = CFAbsoluteTimeGetCurrent()
+                for client in self.obsTsClients.values {
+                    if client.needsKeyframe {
+                        if !isKeyframe {
+                            continue
+                        }
+                        client.needsKeyframe = false
+                        client.startTime = now
+                    }
+                    if !isKeyframe && client.inFlight >= 6 {
+                        client.needsKeyframe = true
+                        self.onRequestKeyframe?()
+                        continue
+                    }
+                    if client.inFlight >= 10 {
+                        client.needsKeyframe = true
+                        self.onRequestKeyframe?()
+                        continue
+                    }
+                    let pts90k = UInt64(max(0.0, (now - client.startTime) * 90000.0))
+                    let tsData = client.muxer.muxFrame(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe, isHEVC: isHEVC)
+                    client.inFlight += 1
+                    client.connection.send(content: tsData, completion: .contentProcessed { [weak self] error in
+                        client.inFlight = max(0, client.inFlight - 1)
+                        if error != nil {
+                            self?.obsTsClients.removeValue(forKey: client.id)
+                            client.connection.cancel()
+                            self?.updateCounts()
+                        }
+                    })
+                }
+            }
         }
     }
 
@@ -229,7 +459,7 @@ final class StreamServer: ObservableObject {
     }
 
     private func updateCounts() {
-        let vCount = videoClients.count
+        let vCount = videoClients.count + obsTsClients.count
         let cCount = controlClients.count
         DispatchQueue.main.async {
             self.videoClientCount = vCount
