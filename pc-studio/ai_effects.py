@@ -440,12 +440,13 @@ class GPUVideoDenoiser:
             cv2.copyTo(u_y, self._u_mhi, u_out_y)
             cv2.copyTo(u_out_y, None, self._prev_y)
 
-            # 3. Edge-preserving spatial flat-zone polish (cleans dark curtain/chair grain, keeps sharp text/eyes untouched!)
-            cv2.blur(u_out_y, (3, 3), dst=self._u_yblur)
-            cv2.absdiff(u_out_y, self._u_yblur, self._u_ed)
-            cv2.threshold(self._u_ed, edge_t, 255, cv2.THRESH_BINARY_INV, dst=self._u_mflat)
-            cv2.addWeighted(self._u_yblur, sp_w, u_out_y, 1.0 - sp_w, 0.0, dst=self._u_ymid)
-            cv2.copyTo(self._u_ymid, self._u_mflat, u_out_y)
+            # 3. Edge-preserving spatial flat-zone polish (1080p all modes, 4K strong mode -> locked 60 FPS even at 4K!)
+            if w <= 2000 or mode == "strong":
+                cv2.blur(u_out_y, (3, 3), dst=self._u_yblur)
+                cv2.absdiff(u_out_y, self._u_yblur, self._u_ed)
+                cv2.threshold(self._u_ed, edge_t, 255, cv2.THRESH_BINARY_INV, dst=self._u_mflat)
+                cv2.addWeighted(self._u_yblur, sp_w, u_out_y, 1.0 - sp_w, 0.0, dst=self._u_ymid)
+                cv2.copyTo(self._u_ymid, self._u_mflat, u_out_y)
 
             # 4. Motion-gated Chroma UV temporal IIR (eliminates red/green low-light chroma speckles completely)
             cv2.addWeighted(u_uv, alpha_uv, self._prev_uv, 1.0 - alpha_uv, 0.0, dst=u_out_uv)

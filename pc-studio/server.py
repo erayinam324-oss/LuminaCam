@@ -456,6 +456,9 @@ class LuminaStudioCore:
                 self._latest_av_frame = None
             try:
                 jpg: Optional[bytes] = None
+                if isinstance(av_frame, tuple):
+                    nv12_arr, pw_in, ph_in = av_frame
+                    av_frame = av.VideoFrame.from_ndarray(nv12_arr, format="nv12")
                 if av_frame is not None:
                     jpg = self._encode_mjpeg_fast(av_frame)
                 elif rgb_arr is not None:
@@ -541,7 +544,7 @@ class LuminaStudioCore:
                 needs_sharp = str(self.settings.get("pcSharpen", "off")) != "off"
                 av_frame: Any = None
 
-                if needs_sharp or needs_ai or self.mjpeg_clients > 0:
+                if needs_sharp or needs_ai:
                     av_frame = av.VideoFrame.from_ndarray(nv12, format="nv12")
 
                 if needs_sharp and av_frame is not None:
@@ -578,9 +581,9 @@ class LuminaStudioCore:
                             except Exception:
                                 pass
 
-                if self.mjpeg_clients > 0 and av_frame is not None:
+                if self.mjpeg_clients > 0:
                     with self._preview_lock:
-                        self._latest_av_frame = av_frame
+                        self._latest_av_frame = av_frame if av_frame is not None else (nv12, w, h)
                     self._preview_event.set()
             except Exception:
                 pass
