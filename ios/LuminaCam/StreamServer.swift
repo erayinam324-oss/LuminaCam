@@ -128,7 +128,8 @@ final class StreamServer: ObservableObject {
         let pts90k = udpLastPts == 0 ? rawPts : max(udpLastPts + 150, rawPts)
         udpLastPts = pts90k
 
-        let tsData = udpMuxer.muxFrame(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe, isHEVC: isHEVC)
+        // Send PAT+PMT on EVERY frame (only 376 bytes!) so FFmpeg/OBS locks on with tiny probesize -> ultra-low latency!
+        let tsData = udpMuxer.muxFrame(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe, isHEVC: isHEVC, includePsi: true)
         let chunkSize = 1316 // 7 x 188-byte MPEG-TS packets (broadcast MTU standard, 0 IP fragmentation!)
         let total = tsData.count
         tsData.withUnsafeBytes { rawBuf in
@@ -187,11 +188,11 @@ final class StreamServer: ObservableObject {
             return pkt
         }
 
-        mutating func muxFrame(annexB: Data, pts90k: UInt64, isKeyframe: Bool, isHEVC: Bool) -> Data {
+        mutating func muxFrame(annexB: Data, pts90k: UInt64, isKeyframe: Bool, isHEVC: Bool, includePsi: Bool = false) -> Data {
             var out = Data()
             out.reserveCapacity(annexB.count + (annexB.count / 180 + 4) * 188)
 
-            if isKeyframe {
+            if isKeyframe || includePsi {
                 let pat: [UInt8] = [0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00]
                 let stype: UInt8 = isHEVC ? 0x24 : 0x1B
                 let pmt: [UInt8] = [
