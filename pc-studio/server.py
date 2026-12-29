@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import plistlib
 import socket
 import struct
 import subprocess
@@ -80,51 +81,85 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 }
 
 
+def _usbmux_rpc(sock: socket.socket, payload_dict: Dict[str, Any], tag: int = 1) -> Dict[str, Any]:
+    body = plistlib.dumps(payload_dict, fmt=plistlib.FMT_XML)
+    sock.sendall(struct.pack("<IIII", 16 + len(body), 1, 8, tag) + body)
+    rhdr = bytearray()
+    while len(rhdr) < 16:
+        c = sock.recv(16 - len(rhdr))
+        if not c:
+            raise OSError("usbmuxd bağlantısı kapandı")
+        rhdr.extend(c)
+    rlen = struct.unpack("<I", rhdr[:4])[0]
+    rem = rlen - 16
+    buf = bytearray()
+    while len(buf) < rem:
+        c = sock.recv(rem - len(buf))
+        if not c:
+            break
+        buf.extend(c)
+    return plistlib.loads(bytes(buf))
+
+
+def open_direct_usb_socket(port: int, timeout: float = 3.0) -> socket.socket:
+    """Opens a direct zero-proxy OS socket through Apple Mobile Device Service (usbmuxd 127.0.0.1:27015)."""
+    ls = socket.create_connection(("127.0.0.1", 27015), timeout=timeout)
+    try:
+        resp = _usbmux_rpc(
+            ls,
+            {"MessageType": "ListDevices", "ClientVersionString": "LuminaCam", "ProgName": "LuminaCam"},
+            tag=1,
+        )
+    finally:
+        ls.close()
+    usb_devs = [
+        d for d in resp.get("DeviceList", [])
+        if (d.get("Properties") or {}).get("ConnectionType") == "USB"
+    ]
+    if not usb_devs:
+        raise RuntimeError("USB-C ile bağlı iPad bulunamadı (kabloyu ve Apple USB sürücüsünü kontrol edin).")
+    dev_id = usb_devs[0]["DeviceID"]
+
+    cs = socket.create_connection(("127.0.0.1", 27015), timeout=timeout)
+    cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    cs.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+    cresp = _usbmux_rpc(
+        cs,
+        {
+            "MessageType": "Connect",
+            "ClientVersionString": "LuminaCam",
+            "ProgName": "LuminaCam",
+            "DeviceID": dev_id,
+            "PortNumber": socket.htons(port),
+        },
+        tag=2,
+    )
+    if cresp.get("Number", -1) != 0:
+        cs.close()
+        raise RuntimeError(f"iPad port {port} USB bağlantısı reddedildi (LuminaCam iPad'de açık mı?)")
+    return cs
+
+
 class USBMuxForwarder:
-    """Manages USB cable port-forwarding to iPad via pymobiledevice3 usbmux."""
+    """Lightweight USB presence checker (direct zero-proxy sockets are opened in video/control loops)."""
 
     def __init__(self) -> None:
-        self._procs: List[subprocess.Popen] = []
         self.active = False
         self.last_error: Optional[str] = None
 
     def start(self) -> bool:
-        self.stop()
         self.last_error = None
         try:
-            for port in (VIDEO_PORT, CONTROL_PORT):
-                p = subprocess.Popen(
-                    [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", str(port), str(port)],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                self._procs.append(p)
-            time.sleep(0.55)
-            for p in self._procs:
-                if p.poll() is not None:
-                    err = (p.stderr.read() if p.stderr else b"").decode("utf-8", errors="ignore").strip()
-                    self.last_error = err or "USB cihazı bulunamadı (Apple Devices / iTunes sürücüsünü ve kabloyu kontrol edin)."
-                    self.stop()
-                    return False
+            test_sock = open_direct_usb_socket(CONTROL_PORT, timeout=2.5)
+            test_sock.close()
             self.active = True
             return True
         except Exception as exc:
-            self.last_error = f"USB köprüsü başlatılamadı: {exc}"
-            self.stop()
+            self.last_error = str(exc)
+            self.active = False
             return False
 
     def stop(self) -> None:
-        for p in self._procs:
-            try:
-                p.terminate()
-                p.wait(timeout=1.0)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-        self._procs.clear()
         self.active = False
 
 
@@ -634,12 +669,14 @@ class LuminaStudioCore:
                         q_cond.notify_all()
 
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                # 1 MB TCP receive buffer absorbs fast-motion 4K bursts cleanly without multi-second lag
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
-                sock.settimeout(3.0)
-                sock.connect((self.target_host, VIDEO_PORT))
+                if self.connection_mode == "usb":
+                    sock = open_direct_usb_socket(VIDEO_PORT, timeout=3.0)
+                else:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+                    sock.settimeout(3.0)
+                    sock.connect((self.target_host, VIDEO_PORT))
                 sock.settimeout(1.0)
 
                 self.connected = True
@@ -770,15 +807,19 @@ class LuminaStudioCore:
         while not self._stop_event.is_set():
             sock: Optional[socket.socket] = None
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.settimeout(3.0)
-                sock.connect((self.target_host, CONTROL_PORT))
+                if self.connection_mode == "usb":
+                    sock = open_direct_usb_socket(CONTROL_PORT, timeout=3.0)
+                else:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.settimeout(3.0)
+                    sock.connect((self.target_host, CONTROL_PORT))
                 sock.settimeout(1.0)
                 with self._ctrl_lock:
                     self._ctrl_sock = sock
 
                 self.send_control({"action": "get_state"})
+                usb_tuned = False
                 buf = b""
                 while not self._stop_event.is_set():
                     try:
@@ -807,6 +848,13 @@ class LuminaStudioCore:
                                     for k, v in saved_pc.items():
                                         if k not in msg["settings"]:
                                             self.settings[k] = v
+                                    # Windows usbmuxd over iPad 10 USB 2.0 caps around ~7.9 Mbps: auto-tune initial USB connect to 6.5 Mbps HEVC so it never stalls!
+                                    if self.connection_mode == "usb" and not usb_tuned:
+                                        usb_tuned = True
+                                        if float(self.settings.get("bitrateMbps", 18.0)) > 7.0 or self.settings.get("codec") != "hevc":
+                                            self.settings["bitrateMbps"] = 6.5
+                                            self.settings["codec"] = "hevc"
+                                            self.send_control({"action": "set_settings", "settings": self.settings})
                                 self.notify_ui()
                         except Exception:
                             pass
