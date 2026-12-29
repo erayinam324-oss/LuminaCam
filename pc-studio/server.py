@@ -132,9 +132,13 @@ class LuminaStudioCore:
         self._vcam_lock = threading.Lock()
 
         self.latest_rgb: Optional[np.ndarray] = None
+        self._latest_av_frame: Any = None
+        self._preview_lock = threading.Lock()
+        self._preview_event = threading.Event()
         self.latest_jpeg: bytes = self._make_standby_jpeg()
         self.frame_event = threading.Event()
         self.frame_seq = 0
+        self.mjpeg_clients = 0
 
         self.pc_fps = 0.0
         self.pc_bitrate_mbps = 0.0
@@ -148,6 +152,8 @@ class LuminaStudioCore:
         self._video_thread: Optional[threading.Thread] = None
         self._control_thread: Optional[threading.Thread] = None
         self._test_thread: Optional[threading.Thread] = None
+        self._preview_thread = threading.Thread(target=self._preview_loop, daemon=True)
+        self._preview_thread.start()
         self._ctrl_sock: Optional[socket.socket] = None
         self._ctrl_lock = threading.Lock()
 
@@ -220,6 +226,10 @@ class LuminaStudioCore:
             self.target_host = "127.0.0.1"
         else:
             clean_host = (host or "").strip()
+            if clean_host.startswith("http://"):
+                clean_host = clean_host[7:]
+            if ":" in clean_host:
+                clean_host = clean_host.split(":", 1)[0].strip()
             if not clean_host:
                 return {"ok": False, "error": "Lütfen iPad'in Wi-Fi IP adresini girin."}
             self.target_host = clean_host
@@ -330,13 +340,75 @@ class LuminaStudioCore:
             self.virtualcam_device = None
             return f"OBS Virtual Camera açılamadı ({exc}). OBS Studio yüklü olduğundan emin olun."
 
-    def _push_frame(self, rgb: np.ndarray, jpeg_quality: int = 86) -> None:
+    def _preview_loop(self) -> None:
+        """Dedicated background thread for Studio/OBS MJPEG preview so H.264 decode & VirtualCam NEVER block."""
+        while True:
+            self._preview_event.wait(timeout=0.5)
+            self._preview_event.clear()
+            if self.mjpeg_clients <= 0:
+                continue
+            with self._preview_lock:
+                av_frame = self._latest_av_frame
+                rgb_arr = self.latest_rgb if av_frame is None else None
+                self._latest_av_frame = None
+            try:
+                if av_frame is not None:
+                    w, h = av_frame.width, av_frame.height
+                    # Fast SIMD C-level downscale via FFmpeg swscale for snappy 60fps browser preview
+                    if w > 1280:
+                        pw = 1280
+                        ph = int(h * 1280 / w) & ~1
+                        rgb = av_frame.reformat(width=pw, height=ph, format="rgb24").to_ndarray()
+                    else:
+                        rgb = av_frame.to_ndarray(format="rgb24")
+                    img = Image.fromarray(rgb)
+                elif rgb_arr is not None:
+                    h, w = rgb_arr.shape[:2]
+                    if w > 1280:
+                        step = max(2, w // 1280)
+                        img = Image.fromarray(rgb_arr[::step, ::step])
+                    else:
+                        img = Image.fromarray(rgb_arr)
+                else:
+                    continue
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=82)
+                self.latest_jpeg = buf.getvalue()
+                self.frame_seq += 1
+                self.frame_event.set()
+            except Exception:
+                pass
+
+    def _push_av_frame(self, av_frame: Any) -> None:
+        """Ultra-fast non-blocking frame handoff from H.264 decoder to VirtualCam and Preview thread."""
+        w, h = av_frame.width, av_frame.height
+        self.decoded_width = w
+        self.decoded_height = h
+
+        if self.virtualcam_enabled:
+            rgb = av_frame.to_ndarray(format="rgb24")
+            with self._vcam_lock:
+                err = self._ensure_vcam_locked(w, h, int(self.settings.get("fps", 60)))
+                if err is None and self._vcam is not None:
+                    try:
+                        self._vcam.send(rgb)
+                    except Exception:
+                        pass
+            if self.mjpeg_clients > 0:
+                with self._preview_lock:
+                    self._latest_av_frame = None
+                    self.latest_rgb = rgb
+                self._preview_event.set()
+        elif self.mjpeg_clients > 0:
+            with self._preview_lock:
+                self._latest_av_frame = av_frame
+            self._preview_event.set()
+
+    def _push_frame(self, rgb: np.ndarray, jpeg_quality: int = 82) -> None:
         h, w = rgb.shape[:2]
         self.decoded_width = w
         self.decoded_height = h
-        self.latest_rgb = rgb
 
-        # Send to Windows Virtual Camera (OBS Virtual Camera)
         if self.virtualcam_enabled:
             with self._vcam_lock:
                 err = self._ensure_vcam_locked(w, h, int(self.settings.get("fps", 60)))
@@ -346,15 +418,11 @@ class LuminaStudioCore:
                     except Exception:
                         pass
 
-        # Encode preview / OBS Browser Source MJPEG frame
-        img = Image.fromarray(rgb)
-        if w > 1920:
-            img = img.resize((1920, int(h * 1920 / w)), Image.Resampling.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=jpeg_quality)
-        self.latest_jpeg = buf.getvalue()
-        self.frame_seq += 1
-        self.frame_event.set()
+        if self.mjpeg_clients > 0:
+            with self._preview_lock:
+                self._latest_av_frame = None
+                self.latest_rgb = rgb
+            self._preview_event.set()
 
     def _recv_exact(self, sock: socket.socket, n: int) -> Optional[bytes]:
         chunks = bytearray()
@@ -378,7 +446,7 @@ class LuminaStudioCore:
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
                 sock.settimeout(3.0)
                 sock.connect((self.target_host, VIDEO_PORT))
                 sock.settimeout(1.0)
@@ -388,7 +456,9 @@ class LuminaStudioCore:
                 self.notify_ui()
 
                 codec = av.CodecContext.create("h264", "r")
-                codec.thread_type = "AUTO"
+                codec.thread_type = "SLICE"
+                codec.flags |= av.codec.context.Flags.low_delay
+                codec.flags2 |= av.codec.context.Flags2.fast
 
                 frames = 0
                 bytes_acc = 0
@@ -415,8 +485,7 @@ class LuminaStudioCore:
                         packet = av.Packet(payload)
                         decoded_frames = codec.decode(packet)
                         for frame in decoded_frames:
-                            rgb = frame.to_ndarray(format="rgb24")
-                            self._push_frame(rgb)
+                            self._push_av_frame(frame)
                             frames += 1
                     except Exception:
                         continue
@@ -584,11 +653,12 @@ async def handle_mjpeg(request: web.Request) -> web.StreamResponse:
         },
     )
     await resp.prepare(request)
+    core.mjpeg_clients += 1
     last_seq = -1
     try:
         while True:
             if core.frame_seq == last_seq:
-                await asyncio.sleep(0.014)
+                await asyncio.sleep(0.01)
                 continue
             last_seq = core.frame_seq
             jpg = core.latest_jpeg
@@ -601,6 +671,8 @@ async def handle_mjpeg(request: web.Request) -> web.StreamResponse:
             )
     except (ConnectionResetError, asyncio.CancelledError, BrokenPipeError):
         pass
+    finally:
+        core.mjpeg_clients = max(0, core.mjpeg_clients - 1)
     return resp
 
 

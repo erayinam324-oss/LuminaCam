@@ -701,10 +701,13 @@ async function deleteUserPreset(name) {
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onopen = () => {
+    document.getElementById('preview').src = '/stream.mjpg?t=' + Date.now();
+  };
   ws.onmessage = (ev) => {
     try { syncUI(JSON.parse(ev.data)); } catch {}
   };
-  ws.onclose = () => setTimeout(connectWS, 1500);
+  ws.onclose = () => setTimeout(connectWS, 1200);
 }
 
 connectWS();
