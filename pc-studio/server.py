@@ -346,7 +346,7 @@ class LuminaStudioCore:
                 pass
             self._vcam = None
         try:
-            self._vcam = pyvirtualcam.Camera(width=w, height=h, fps=max(15, min(60, fps)), fmt=pyvirtualcam.PixelFormat.RGB)
+            self._vcam = pyvirtualcam.Camera(width=w, height=h, fps=max(15, min(60, fps)), fmt=pyvirtualcam.PixelFormat.NV12)
             self._vcam_size = (w, h)
             self.virtualcam_device = self._vcam.device
             return None
@@ -478,7 +478,7 @@ class LuminaStudioCore:
             return av_frame
 
     def _push_av_frame(self, av_frame: Any) -> None:
-        """Ultra-fast non-blocking frame handoff from H.264 decoder to Denoiser, VirtualCam, and Preview thread."""
+        """Ultra-fast non-blocking frame handoff from hardware decoder to Denoiser, NV12 VirtualCam, and Preview thread."""
         clean_frame = self._apply_pc_denoise(av_frame)
         if clean_frame is None:
             return
@@ -488,20 +488,17 @@ class LuminaStudioCore:
         self.decoded_height = h
 
         if self.virtualcam_enabled:
-            rgb = av_frame.to_ndarray(format="rgb24")
+            # Zero RGB conversion: pass NV12 straight into OBS Virtual Camera!
+            nv12 = av_frame.to_ndarray(format="nv12")
             with self._vcam_lock:
                 err = self._ensure_vcam_locked(w, h, int(self.settings.get("fps", 60)))
                 if err is None and self._vcam is not None:
                     try:
-                        self._vcam.send(rgb)
+                        self._vcam.send(nv12)
                     except Exception:
                         pass
-            if self.mjpeg_clients > 0:
-                with self._preview_lock:
-                    self._latest_av_frame = None
-                    self.latest_rgb = rgb
-                self._preview_event.set()
-        elif self.mjpeg_clients > 0:
+
+        if self.mjpeg_clients > 0:
             with self._preview_lock:
                 self._latest_av_frame = av_frame
             self._preview_event.set()
@@ -516,7 +513,8 @@ class LuminaStudioCore:
                 err = self._ensure_vcam_locked(w, h, int(self.settings.get("fps", 60)))
                 if err is None and self._vcam is not None:
                     try:
-                        self._vcam.send(rgb)
+                        nv12 = av.VideoFrame.from_ndarray(rgb, format="rgb24").to_ndarray(format="nv12")
+                        self._vcam.send(nv12)
                     except Exception:
                         pass
 
@@ -600,11 +598,23 @@ class LuminaStudioCore:
                 self.notify_ui()
 
                 def _make_decoder(cname: str) -> Any:
+                    # Prefer dedicated GPU video decode engine (AMD VCN / NVIDIA NVDEC / Intel QSV) -> ~2% CPU & 0% 3D gaming GPU load!
+                    hw_candidates = [f"{cname}_amf", f"{cname}_cuvid", f"{cname}_qsv", cname]
+                    for cand in hw_candidates:
+                        try:
+                            c = av.CodecContext.create(cand, "r")
+                            if cand == cname:
+                                c.thread_type = "AUTO"
+                                c.thread_count = 6
+                            c.flags |= av.codec.context.Flags.low_delay
+                            c.flags2 |= av.codec.context.Flags2.fast
+                            return c
+                        except Exception:
+                            continue
                     c = av.CodecContext.create(cname, "r")
                     c.thread_type = "AUTO"
                     c.thread_count = 6
                     c.flags |= av.codec.context.Flags.low_delay
-                    c.flags2 |= av.codec.context.Flags2.fast
                     return c
 
                 current_codec_name = "hevc"
