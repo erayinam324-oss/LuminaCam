@@ -570,6 +570,11 @@ function wsSend(obj) {
 }
 
 function pushSetting(patch) {
+  if (throttleTimer) {
+    clearTimeout(throttleTimer);
+    throttleTimer = null;
+    pendingPatch = {};
+  }
   Object.assign(state.settings, patch);
   wsSend({ action: 'update_settings', settings: patch });
 }
@@ -609,7 +614,16 @@ function setRes(val) {
 }
 function setFps(val) { setPillActive('fpsPills', val); pushSetting({ fps: val }); }
 function setRot(val) { setPillActive('rotPills', val); pushSetting({ rotation: val }); }
-function setExpMode(val) { setPillActive('expPills', val); pushSetting({ exposureMode: val }); }
+function setExpMode(val) {
+  setPillActive('expPills', val);
+  const patch = { exposureMode: val };
+  if (val === 'auto') {
+    patch.exposureBias = 0.0;
+    document.getElementById('sEv').value = 0;
+    document.getElementById('vEv').textContent = '0.0 EV';
+  }
+  pushSetting(patch);
+}
 function setFocusMode(val) { setPillActive('focPills', val); pushSetting({ focusMode: val }); }
 function setWbMode(val) { setPillActive('wbPills', val); pushSetting({ whiteBalanceMode: val }); }
 function setColorPreset(val) { setPillActive('colorPresets', val); pushSetting({ colorPreset: val }); }
@@ -702,6 +716,45 @@ function syncUI(data) {
   if (s.bitrateMbps !== undefined && document.activeElement.id !== 'sBitrate') {
     document.getElementById('sBitrate').value = s.bitrateMbps;
     document.getElementById('vBitrate').textContent = Math.round(s.bitrateMbps) + ' Mbps';
+  }
+
+  // Visually reflect Auto vs Manual on Pro sliders so Auto state is unmistakable
+  const expIsManual = s.exposureMode === 'manual';
+  document.getElementById('sIso').style.opacity = expIsManual ? '1' : '0.4';
+  document.getElementById('sShutter').style.opacity = expIsManual ? '1' : '0.4';
+  if (!expIsManual) {
+    document.getElementById('vIso').textContent = s.exposureMode === 'locked' ? 'Kilitli' : 'Otomatik';
+    document.getElementById('vShutter').textContent = s.exposureMode === 'locked' ? 'Kilitli' : 'Otomatik';
+  } else {
+    if (document.activeElement.id !== 'sIso' && s.iso !== undefined) {
+      document.getElementById('sIso').value = Math.round(s.iso);
+      document.getElementById('vIso').textContent = Math.round(s.iso);
+    }
+    if (document.activeElement.id !== 'sShutter' && s.shutterSpeedDenom !== undefined) {
+      document.getElementById('sShutter').value = Math.round(s.shutterSpeedDenom);
+      document.getElementById('vShutter').textContent = '1/' + Math.round(s.shutterSpeedDenom) + 's';
+    }
+  }
+  if (document.activeElement.id !== 'sEv' && s.exposureBias !== undefined) {
+    document.getElementById('sEv').value = s.exposureBias;
+    document.getElementById('vEv').textContent = parseFloat(s.exposureBias).toFixed(1) + ' EV';
+  }
+
+  const focIsManual = s.focusMode === 'manual';
+  document.getElementById('sFocus').style.opacity = focIsManual ? '1' : '0.4';
+  if (!focIsManual) {
+    document.getElementById('vFocus').textContent = s.focusMode === 'locked' ? 'Kilitli' : 'Otomatik';
+  } else if (document.activeElement.id !== 'sFocus' && s.focusPosition !== undefined) {
+    document.getElementById('sFocus').value = s.focusPosition;
+    document.getElementById('vFocus').textContent = parseFloat(s.focusPosition).toFixed(2);
+  }
+
+  const wbIsManual = s.whiteBalanceMode === 'manual';
+  document.getElementById('sTemp').style.opacity = wbIsManual ? '1' : '0.4';
+  document.getElementById('sTint').style.opacity = wbIsManual ? '1' : '0.4';
+  if (!wbIsManual) {
+    document.getElementById('vTemp').textContent = s.whiteBalanceMode === 'locked' ? 'Kilitli' : 'Otomatik';
+    document.getElementById('vTint').textContent = s.whiteBalanceMode === 'locked' ? 'Kilitli' : 'Otomatik';
   }
 }
 
