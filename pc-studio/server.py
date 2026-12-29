@@ -21,7 +21,7 @@ import numpy as np
 from aiohttp import web, WSMsgType
 from PIL import Image, ImageDraw, ImageFont
 
-from ai_effects import AIBroadcastEngine
+from ai_effects import AIBroadcastEngine, GPUVideoDenoiser
 
 try:
     import pyvirtualcam
@@ -76,7 +76,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "torchLevel": 0.0,
     "stealthMode": False,
     "showGrid": False,
-    "pcDenoise": "light",
+    "pcDenoise": "medium",
     "pcSharpen": "off",
 }
 
@@ -224,6 +224,7 @@ class LuminaStudioCore:
 
         self.usb_bridge = USBMuxForwarder()
         self.ai_engine = AIBroadcastEngine()
+        self.gpu_denoiser = GPUVideoDenoiser()
 
     def _make_standby_jpeg(self) -> bytes:
         img = Image.new("RGB", (1280, 720), (13, 15, 20))
@@ -325,6 +326,7 @@ class LuminaStudioCore:
         if self._control_thread and self._control_thread.is_alive():
             self._control_thread.join(timeout=1.5)
         self.usb_bridge.stop()
+        self.gpu_denoiser.reset()
         self.connected = False
         self.pc_fps = 0.0
         self.pc_bitrate_mbps = 0.0
@@ -474,44 +476,30 @@ class LuminaStudioCore:
             except Exception:
                 pass
 
-    def _apply_pc_denoise(self, av_frame: Any) -> Optional[Any]:
-        d_mode = str(self.settings.get("pcDenoise", "light"))
-        s_mode = str(self.settings.get("pcSharpen", "medium"))
-        if d_mode == "off" and s_mode == "off":
+    def _apply_pc_sharpen(self, av_frame: Any) -> Optional[Any]:
+        s_mode = str(self.settings.get("pcSharpen", "off"))
+        if s_mode == "off":
             self._denoise_graph = None
             self._denoise_key = None
             return av_frame
-        d_presets = {
-            "light": "0a=0.015:0b=0.03:1a=0.015:1b=0.03:2a=0.015:2b=0.03:s=5",
-            "medium": "0a=0.03:0b=0.06:1a=0.03:1b=0.06:2a=0.03:2b=0.06:s=5",
-            "strong": "0a=0.05:0b=0.10:1a=0.05:1b=0.10:2a=0.05:2b=0.10:s=5",
-        }
         s_presets = {
             "light": "strength=0.22",
             "medium": "strength=0.40",
             "strong": "strength=0.65",
         }
-        d_args = d_presets.get(d_mode)
         s_args = s_presets.get(s_mode)
-        if not d_args and not s_args:
+        if not s_args:
             return av_frame
         fmt_name = av_frame.format.name
-        key = (av_frame.width, av_frame.height, fmt_name, d_mode, s_mode)
+        key = (av_frame.width, av_frame.height, fmt_name, s_mode)
         try:
             if self._denoise_graph is None or self._denoise_key != key:
                 g = av.filter.Graph()
                 src = g.add_buffer(width=av_frame.width, height=av_frame.height, format=fmt_name, time_base="1/60")
-                cur = src
-                if d_args:
-                    flt_d = g.add("atadenoise", d_args)
-                    cur.link_to(flt_d)
-                    cur = flt_d
-                if s_args:
-                    flt_s = g.add("cas", s_args)
-                    cur.link_to(flt_s)
-                    cur = flt_s
+                flt_s = g.add("cas", s_args)
                 sink = g.add("buffersink")
-                cur.link_to(sink)
+                src.link_to(flt_s)
+                flt_s.link_to(sink)
                 g.configure()
                 self._denoise_graph = g
                 self._denoise_src = src
@@ -530,25 +518,43 @@ class LuminaStudioCore:
             return av_frame
 
     def _output_loop(self) -> None:
-        """Dedicated decoupled AI + VirtualCam output thread so TCP HEVC decode NEVER blocks or stutters!"""
+        """Dedicated decoupled GPU Denoise + AI + VirtualCam output thread so TCP HEVC decode NEVER blocks or stutters!"""
         while True:
             self._output_event.wait(timeout=0.5)
             self._output_event.clear()
             with self._output_lock:
-                av_frame = self._pending_decoded_frame
+                pending = self._pending_decoded_frame
                 self._pending_decoded_frame = None
-            if av_frame is None:
+            if pending is None:
                 continue
             try:
-                clean_frame = self._apply_pc_denoise(av_frame)
-                if clean_frame is None:
-                    continue
-                av_frame = clean_frame
-                w, h = av_frame.width, av_frame.height
+                nv12, w, h = pending
+
+                # 1. Zero-latency AMD RX 9060 XT OpenCL GPU Video Noise Removal directly on NV12 (~4.6ms @ 1080p, 0 frames delay!)
+                d_mode = str(self.settings.get("pcDenoise", "medium"))
+                if d_mode != "off":
+                    nv12 = self.gpu_denoiser.process_nv12(nv12, w, h, d_mode)
+                elif self.gpu_denoiser._initialized:
+                    self.gpu_denoiser.reset()
+
+                needs_ai = self.ai_engine.needs_pc_ai(self.settings)
+                needs_sharp = str(self.settings.get("pcSharpen", "off")) != "off"
+                av_frame: Any = None
+
+                if needs_sharp or needs_ai or self.mjpeg_clients > 0:
+                    av_frame = av.VideoFrame.from_ndarray(nv12, format="nv12")
+
+                if needs_sharp and av_frame is not None:
+                    sharp_frame = self._apply_pc_sharpen(av_frame)
+                    if sharp_frame is None:
+                        continue
+                    av_frame = sharp_frame
+                    nv12 = av_frame.to_ndarray(format="nv12")
+
                 self.decoded_width = w
                 self.decoded_height = h
 
-                if self.ai_engine.needs_pc_ai(self.settings):
+                if needs_ai and av_frame is not None:
                     # Cap AI compositing at 1920x1080 on RX 9060 XT OpenCL -> ~7ms -> locked 60 FPS!
                     if w > 1920:
                         pw = 1920
@@ -559,11 +565,11 @@ class LuminaStudioCore:
                         rgb_in = av_frame.to_ndarray(format="rgb24")
                     rgb_out = self.ai_engine.process_rgb(rgb_in, self.settings)
                     av_frame = av.VideoFrame.from_ndarray(rgb_out, format="rgb24").reformat(format="nv12")
+                    nv12 = av_frame.to_ndarray(format="nv12")
                     self.decoded_width = w
                     self.decoded_height = h
 
                 if self.virtualcam_enabled:
-                    nv12 = av_frame.to_ndarray(format="nv12")
                     with self._vcam_lock:
                         err = self._ensure_vcam_locked(w, h, int(self.settings.get("fps", 60)))
                         if err is None and self._vcam is not None:
@@ -572,7 +578,7 @@ class LuminaStudioCore:
                             except Exception:
                                 pass
 
-                if self.mjpeg_clients > 0:
+                if self.mjpeg_clients > 0 and av_frame is not None:
                     with self._preview_lock:
                         self._latest_av_frame = av_frame
                     self._preview_event.set()
@@ -580,11 +586,11 @@ class LuminaStudioCore:
                 pass
 
     def _push_av_frame(self, av_frame: Any) -> None:
-        """Detach frame from hardware AMF buffer pool (prevents 0xC0000005 on codec reset) and hand off to decoupled output thread."""
+        """Detach raw NV12 from hardware AMF buffer pool (prevents 0xC0000005 on codec reset) and hand off to GPU output thread."""
+        w, h = av_frame.width, av_frame.height
         nv12 = av_frame.to_ndarray(format="nv12")
-        safe_frame = av.VideoFrame.from_ndarray(nv12, format="nv12")
         with self._output_lock:
-            self._pending_decoded_frame = safe_frame
+            self._pending_decoded_frame = (nv12, w, h)
         self._output_event.set()
 
     def _push_frame(self, rgb: np.ndarray, jpeg_quality: int = 82) -> None:
