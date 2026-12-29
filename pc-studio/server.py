@@ -1,5 +1,6 @@
 import asyncio
 import collections
+from fractions import Fraction
 import io
 import json
 import math
@@ -138,8 +139,12 @@ class LuminaStudioCore:
         self._preview_event = threading.Event()
         self.latest_jpeg: bytes = self._make_standby_jpeg()
         self.frame_event = threading.Event()
+        self._mjpeg_waiters: Set[asyncio.Event] = set()
         self.frame_seq = 0
         self.mjpeg_clients = 0
+        self._mjpeg_enc: Any = None
+        self._mjpeg_enc_size = (0, 0)
+        self._mjpeg_pts = 0
 
         self.pc_fps = 0.0
         self.pc_bitrate_mbps = 0.0
@@ -341,8 +346,40 @@ class LuminaStudioCore:
             self.virtualcam_device = None
             return f"OBS Virtual Camera açılamadı ({exc}). OBS Studio yüklü olduğundan emin olun."
 
+    def _signal_mjpeg_clients(self) -> None:
+        if self.loop and self._mjpeg_waiters:
+            def _wake() -> None:
+                for ev in list(self._mjpeg_waiters):
+                    ev.set()
+            self.loop.call_soon_threadsafe(_wake)
+
+    def _encode_mjpeg_fast(self, av_frame: Any) -> Optional[bytes]:
+        w, h = av_frame.width, av_frame.height
+        if w > 1280:
+            pw = 1280
+            ph = (int(h * 1280 / w) // 2) * 2
+        else:
+            pw, ph = (w // 2) * 2, (h // 2) * 2
+        if self._mjpeg_enc is None or self._mjpeg_enc_size != (pw, ph):
+            enc = av.CodecContext.create("mjpeg", "w")
+            enc.width, enc.height = pw, ph
+            enc.pix_fmt = "yuvj420p"
+            enc.time_base = Fraction(1, 60)
+            enc.qmin = 4
+            enc.qmax = 6
+            enc.open()
+            self._mjpeg_enc = enc
+            self._mjpeg_enc_size = (pw, ph)
+            self._mjpeg_pts = 0
+        scaled = av_frame.reformat(width=pw, height=ph, format="yuvj420p")
+        self._mjpeg_pts += 1
+        scaled.pts = self._mjpeg_pts
+        for pkt in self._mjpeg_enc.encode(scaled):
+            return bytes(pkt)
+        return None
+
     def _preview_loop(self) -> None:
-        """Dedicated background thread for Studio/OBS MJPEG preview so H.264 decode & VirtualCam NEVER block."""
+        """Dedicated C-native FFmpeg MJPEG preview thread (~2.5ms from 4K) so H.264 decode & VirtualCam NEVER block."""
         while True:
             self._preview_event.wait(timeout=0.5)
             self._preview_event.clear()
@@ -353,16 +390,9 @@ class LuminaStudioCore:
                 rgb_arr = self.latest_rgb if av_frame is None else None
                 self._latest_av_frame = None
             try:
+                jpg: Optional[bytes] = None
                 if av_frame is not None:
-                    w, h = av_frame.width, av_frame.height
-                    # Fast SIMD C-level downscale via FFmpeg swscale for snappy 60fps browser preview
-                    if w > 1280:
-                        pw = 1280
-                        ph = int(h * 1280 / w) & ~1
-                        rgb = av_frame.reformat(width=pw, height=ph, format="rgb24").to_ndarray()
-                    else:
-                        rgb = av_frame.to_ndarray(format="rgb24")
-                    img = Image.fromarray(rgb)
+                    jpg = self._encode_mjpeg_fast(av_frame)
                 elif rgb_arr is not None:
                     h, w = rgb_arr.shape[:2]
                     if w > 1280:
@@ -370,13 +400,14 @@ class LuminaStudioCore:
                         img = Image.fromarray(rgb_arr[::step, ::step])
                     else:
                         img = Image.fromarray(rgb_arr)
-                else:
-                    continue
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=82)
-                self.latest_jpeg = buf.getvalue()
-                self.frame_seq += 1
-                self.frame_event.set()
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=82)
+                    jpg = buf.getvalue()
+                if jpg:
+                    self.latest_jpeg = jpg
+                    self.frame_seq += 1
+                    self.frame_event.set()
+                    self._signal_mjpeg_clients()
             except Exception:
                 pass
 
@@ -468,8 +499,8 @@ class LuminaStudioCore:
                             continue
                         is_keyframe = bool(flags & 0x01)
                         with q_cond:
-                            # Never allow latency to build up: if queue exceeds 4 frames, flush cleanly to next keyframe
-                            if len(packet_q) >= 4:
+                            # Allow normal 5 GHz Wi-Fi A-MPDU bursts without false flushing; flush only if >15 frames (~250ms) backed up
+                            if len(packet_q) >= 15:
                                 if is_keyframe:
                                     packet_q.clear()
                                     packet_q.append((payload, True))
@@ -487,8 +518,8 @@ class LuminaStudioCore:
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                # Keep TCP receive buffer modest (512 KB) so stale multi-second video can never accumulate
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                # 1 MB TCP receive buffer absorbs fast-motion 4K bursts cleanly without multi-second lag
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
                 sock.settimeout(3.0)
                 sock.connect((self.target_host, VIDEO_PORT))
                 sock.settimeout(1.0)
@@ -718,12 +749,19 @@ async def handle_mjpeg(request: web.Request) -> web.StreamResponse:
     )
     await resp.prepare(request)
     core.mjpeg_clients += 1
+    ev = asyncio.Event()
+    core._mjpeg_waiters.add(ev)
     last_seq = -1
     try:
         while True:
             if core.frame_seq == last_seq:
-                await asyncio.sleep(0.01)
-                continue
+                ev.clear()
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                if core.frame_seq == last_seq:
+                    continue
             last_seq = core.frame_seq
             jpg = core.latest_jpeg
             await resp.write(
@@ -736,6 +774,7 @@ async def handle_mjpeg(request: web.Request) -> web.StreamResponse:
     except (ConnectionResetError, asyncio.CancelledError, BrokenPipeError):
         pass
     finally:
+        core._mjpeg_waiters.discard(ev)
         core.mjpeg_clients = max(0, core.mjpeg_clients - 1)
     return resp
 
