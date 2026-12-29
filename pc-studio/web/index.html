@@ -352,8 +352,8 @@
           </div>
           <div class="slider-group">
             <div class="slider-head"><span>Bulanıklık Şiddeti (Bokeh)</span><span id="vAiBlur" class="slider-val">0%</span></div>
-            <input id="sAiBlur" type="range" min="0" max="1" step="0.02" value="0"
-              oninput="document.getElementById('vAiBlur').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({portraitBlur: parseFloat(this.value), backgroundMode: parseFloat(this.value)>0.01 ? 'blur' : 'off'})" />
+            <input id="sAiBlur" type="range" min="0" max="1" step="0.01" value="0"
+              oninput="document.getElementById('vAiBlur').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({portraitBlur: parseFloat(this.value), backgroundMode: parseFloat(this.value)>0.005 ? 'blur' : 'off'})" />
           </div>
           <div class="row" style="margin-top:8px;">
             <label>Özel Arka Plan (PC)</label>

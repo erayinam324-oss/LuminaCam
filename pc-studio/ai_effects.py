@@ -52,6 +52,8 @@ class AIBroadcastEngine:
         self._face_cx = 0.5
         self._face_cy = 0.45
         self._face_w = 0.24
+        self._render_cx = 0.5
+        self._render_cy = 0.45
         self._last_matte_small: Optional[np.ndarray] = None
 
         self._worker_lock = threading.Lock()
@@ -196,10 +198,12 @@ class AIBroadcastEngine:
                     tx = (x + fw * 0.5) / 256.0
                     ty = (y + fh * 0.5) / 144.0
                     tw = fw / 256.0
-                    alpha = 0.16
-                    self._face_cx += (tx - self._face_cx) * alpha
-                    self._face_cy += (ty - self._face_cy) * alpha
-                    self._face_w += (tw - self._face_w) * alpha
+                    # 4% deadzone eliminates Haar micro-jitter ("tik tik") when user sits normally
+                    if abs(tx - self._face_cx) > 0.04:
+                        self._face_cx += (tx - self._face_cx) * 0.35
+                    if abs(ty - self._face_cy) > 0.04:
+                        self._face_cy += (ty - self._face_cy) * 0.35
+                    self._face_w += (tw - self._face_w) * 0.15
             if do_matte and self._ensure_session():
                 src = (small.astype(np.float32) * (1.0 / 255.0)).transpose(2, 0, 1)[None, ...]
                 try:
@@ -274,31 +278,52 @@ class AIBroadcastEngine:
                 u_bg = self._green_u
             elif bg_mode == "image":
                 u_bg = self._get_bg_for_size(w, h)
-            elif bg_mode == "blur" or blur_val > 0.01:
-                strength = max(blur_val, 0.55 if bg_mode == "blur" else 0.0)
-                k = max(3, int(strength * 25) | 1)
-                # Fast 1/6-scale bokeh on GPU (0.4ms!)
-                u_bg_s = cv2.resize(u_rgb, (320, 180), interpolation=cv2.INTER_LINEAR)
-                u_bg_s = cv2.GaussianBlur(u_bg_s, (k, k), 0)
-                u_bg = cv2.resize(u_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            elif bg_mode == "blur" or blur_val > 0.005:
+                # True smooth 1%..100% proportional bokeh (NO 0.55 floor!)
+                strength = max(0.0, min(1.0, blur_val))
+                if strength <= 0.005:
+                    u_bg = u_rgb
+                elif strength < 0.25:
+                    # Subtle optical blur at half resolution so 1%-20% looks genuinely gentle & crisp
+                    bw, bh = max(160, w // 2), max(90, h // 2)
+                    sigma = max(0.4, strength * 14.0)
+                    k = max(3, (int(sigma * 3) | 1))
+                    u_bg_s = cv2.resize(u_rgb, (bw, bh), interpolation=cv2.INTER_LINEAR)
+                    u_bg_s = cv2.GaussianBlur(u_bg_s, (k, k), sigma)
+                    u_bg = cv2.resize(u_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                elif strength < 0.60:
+                    bw, bh = max(160, w // 3), max(90, h // 3)
+                    sigma = 2.0 + (strength - 0.25) * 20.0
+                    k = max(5, min(31, int(sigma * 3) | 1))
+                    u_bg_s = cv2.resize(u_rgb, (bw, bh), interpolation=cv2.INTER_LINEAR)
+                    u_bg_s = cv2.GaussianBlur(u_bg_s, (k, k), sigma)
+                    u_bg = cv2.resize(u_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    bw, bh = max(160, w // 4), max(90, h // 4)
+                    sigma = 6.0 + (strength - 0.60) * 28.0
+                    k = max(9, min(41, int(sigma * 3) | 1))
+                    u_bg_s = cv2.resize(u_rgb, (bw, bh), interpolation=cv2.INTER_LINEAR)
+                    u_bg_s = cv2.GaussianBlur(u_bg_s, (k, k), sigma)
+                    u_bg = cv2.resize(u_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
             else:
                 u_bg = u_rgb
             u_out = cv2.blendLinear(u_fg, u_bg, u_m, u_inv)
         else:
             u_out = u_fg
 
-        # 3. Auto Frame (GPU crop & resize)
+        # 60 Hz per-frame gimbal spring interpolation (silky smooth, zero "tik tik" stepping!)
+        self._render_cx += (self._face_cx - self._render_cx) * 0.045
+        self._render_cy += (self._face_cy - self._render_cy) * 0.045
+
+        # 3. Auto Frame (Sub-pixel GPU warpAffine -> zero integer pixel snapping!)
         if auto_frame:
             zf = 1.15 + max(0.0, min(1.0, auto_zoom)) * 1.15
-            cw = max(64, int(w / zf))
-            ch = max(36, int(h / zf))
-            x0 = max(0, min(w - cw, int(self._face_cx * w - cw * 0.5)))
-            y0 = max(0, min(h - ch, int(self._face_cy * h - ch * 0.5)))
-            if self._use_ocl:
-                roi = cv2.UMat(u_out, (y0, y0 + ch), (x0, x0 + cw))
-            else:
-                roi = u_out[y0:y0 + ch, x0:x0 + cw]
-            u_out = cv2.resize(roi, (w, h), interpolation=cv2.INTER_LINEAR)
+            cw = w / zf
+            ch = h / zf
+            x0 = max(0.0, min(w - cw, self._render_cx * w - cw * 0.5))
+            y0 = max(0.0, min(h - ch, self._render_cy * h - ch * 0.5))
+            M = np.array([[zf, 0.0, -x0 * zf], [0.0, zf, -y0 * zf]], dtype=np.float32)
+            u_out = cv2.warpAffine(u_out, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
         # 4. Face-Tracking Vignette Spotlight on GPU
         if face_vig and vig_val > 0.01:
@@ -308,8 +333,8 @@ class AIBroadcastEngine:
                 self._vig_xs = xs / vw
                 self._vig_ys = ys / vh
                 self._vig_grid_size = (vw, vh)
-            cx = 0.5 if auto_frame else self._face_cx
-            cy = 0.48 if auto_frame else self._face_cy
+            cx = 0.5 if auto_frame else self._render_cx
+            cy = 0.48 if auto_frame else self._render_cy
             dx = (self._vig_xs - cx) * 1.35
             dy = (self._vig_ys - cy) * 1.35
             w_fg_small = np.clip(1.0 - (dx * dx + dy * dy) * (vig_val * 1.35), 0.18, 1.0).astype(np.float32)

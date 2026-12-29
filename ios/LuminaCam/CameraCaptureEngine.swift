@@ -52,6 +52,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
     private var aiBusy: Bool = false
     private var cachedMaskBuffer: CVPixelBuffer?
     private var gpuFrameIndex: Int = 0
+    private var targetFaceCenter = CGPoint(x: 0.5, y: 0.55)
     private var smoothedFaceCenter = CGPoint(x: 0.5, y: 0.55)
     private var smoothedFaceSize: CGFloat = 0.25
 
@@ -270,7 +271,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
         var chosenFormat: AVCaptureDevice.Format?
         var chosenFps: Double = 30.0
 
-        // Score all formats: prefer exact resolution & requested fps
+        // Score all formats: prefer exact resolution, requested fps, AND Apple Video HDR (enables hardware ISP multi-frame noise reduction like built-in Camera app!)
         var bestScore = -1.0
         for format in targetDevice.formats {
             let desc = format.formatDescription
@@ -282,7 +283,9 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
             let resScore = 10000.0 - (widthDiff + heightDiff)
             let fpsMatch = maxFps >= desiredFps ? 5000.0 : (maxFps * 50.0)
             let aspectMatch = abs((Double(dims.width) / Double(dims.height)) - (16.0 / 9.0)) < 0.05 ? 2000.0 : 0.0
-            let total = resScore + fpsMatch + aspectMatch
+            let hdrBonus = format.isVideoHDRSupported ? 1200.0 : 0.0
+            let binnedBonus = format.isVideoBinned ? 300.0 : 0.0
+            let total = resScore + fpsMatch + aspectMatch + hdrBonus + binnedBonus
 
             if total > bestScore {
                 bestScore = total
@@ -295,6 +298,9 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
             try targetDevice.lockForConfiguration()
             if let fmt = chosenFormat {
                 targetDevice.activeFormat = fmt
+                if fmt.isVideoHDRSupported {
+                    targetDevice.automaticallyAdjustsVideoHDREnabled = true
+                }
                 let frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(15, Int(chosenFps))))
                 targetDevice.activeVideoMinFrameDuration = frameDuration
                 targetDevice.activeVideoMaxFrameDuration = frameDuration
@@ -537,9 +543,13 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
                     os_unfair_lock_lock(&self.aiStateLock)
                     if let m = newMask { self.cachedMaskBuffer = m }
                     if let pt = newFacePt {
-                        let alpha: CGFloat = 0.16
-                        self.smoothedFaceCenter.x += (pt.x - self.smoothedFaceCenter.x) * alpha
-                        self.smoothedFaceCenter.y += (pt.y - self.smoothedFaceCenter.y) * alpha
+                        // 4% deadzone prevents micro-jitter ("tik tik") when user sits still
+                        if abs(pt.x - self.targetFaceCenter.x) > 0.04 {
+                            self.targetFaceCenter.x += (pt.x - self.targetFaceCenter.x) * 0.4
+                        }
+                        if abs(pt.y - self.targetFaceCenter.y) > 0.04 {
+                            self.targetFaceCenter.y += (pt.y - self.targetFaceCenter.y) * 0.4
+                        }
                     }
                     self.aiBusy = false
                     os_unfair_lock_unlock(&self.aiStateLock)
@@ -547,9 +557,11 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
             }
         }
 
-        // Read latest cached Neural Engine mask & smoothed face center immediately (zero stall!)
+        // 60 Hz per-frame gimbal spring interpolation (zero stepping!)
         os_unfair_lock_lock(&aiStateLock)
         let latestMaskPB = cachedMaskBuffer
+        smoothedFaceCenter.x += (targetFaceCenter.x - smoothedFaceCenter.x) * 0.045
+        smoothedFaceCenter.y += (targetFaceCenter.y - smoothedFaceCenter.y) * 0.045
         let faceCenter = smoothedFaceCenter
         os_unfair_lock_unlock(&aiStateLock)
 
@@ -595,22 +607,25 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
                     kCIInputBackgroundImageKey: greenBG,
                     kCIInputMaskImageKey: mask
                 ])
-            } else if cfg.backgroundMode == "blur" || cfg.portraitBlur > 0.01 {
-                let blurAmount = max(cfg.portraitBlur, cfg.backgroundMode == "blur" ? 0.55 : 0.0)
-                let quarterScale: CGFloat = 0.25
-                let blurRadius = blurAmount * 7.5
-                let smallBG = image
-                    .transformed(by: CGAffineTransform(scaleX: quarterScale, y: quarterScale))
-                    .clampedToExtent()
-                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
-                    .cropped(to: CGRect(x: 0, y: 0, width: extent.width * quarterScale, height: extent.height * quarterScale))
-                let blurredBG = smallBG
-                    .transformed(by: CGAffineTransform(scaleX: 1.0 / quarterScale, y: 1.0 / quarterScale))
-                    .cropped(to: extent)
-                image = image.applyingFilter("CIBlendWithMask", parameters: [
-                    kCIInputBackgroundImageKey: blurredBG,
-                    kCIInputMaskImageKey: mask
-                ])
+            } else if cfg.backgroundMode == "blur" || cfg.portraitBlur > 0.005 {
+                // True proportional 1%..100% bokeh (no 0.55 floor!)
+                let blurAmount = max(0.0, min(1.0, cfg.portraitBlur))
+                if blurAmount > 0.005 {
+                    let downScale: CGFloat = blurAmount < 0.25 ? 0.5 : 0.25
+                    let blurRadius = blurAmount * (downScale == 0.5 ? 14.0 : 12.0)
+                    let smallBG = image
+                        .transformed(by: CGAffineTransform(scaleX: downScale, y: downScale))
+                        .clampedToExtent()
+                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
+                        .cropped(to: CGRect(x: 0, y: 0, width: extent.width * downScale, height: extent.height * downScale))
+                    let blurredBG = smallBG
+                        .transformed(by: CGAffineTransform(scaleX: 1.0 / downScale, y: 1.0 / downScale))
+                        .cropped(to: extent)
+                    image = image.applyingFilter("CIBlendWithMask", parameters: [
+                        kCIInputBackgroundImageKey: blurredBG,
+                        kCIInputMaskImageKey: mask
+                    ])
+                }
             }
         }
 
