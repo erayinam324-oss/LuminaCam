@@ -199,11 +199,11 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
         }
 
         var current = getActiveSettings()
-        if current.lensId.isEmpty, let first = lensInfos.first {
-            current.lensId = first.id
+        if current.lensId.isEmpty, let preferred = lensInfos.first(where: { $0.position == "back" }) ?? lensInfos.first {
+            current.lensId = preferred.id
             setActiveSettings(current)
             DispatchQueue.main.async {
-                self.settings.lensId = first.id
+                self.settings.lensId = preferred.id
             }
         }
 

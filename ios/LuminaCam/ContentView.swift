@@ -73,6 +73,51 @@ final class StudioController: ObservableObject {
                 self?.handleControlCommand(cmd)
             }
         }
+
+        webRTC.onGetStateJSON = { [weak self] in
+            guard let self = self else { return nil }
+            let payload = self.buildTelemetryPayload()
+            return try? JSONEncoder().encode(payload)
+        }
+
+        webRTC.onApplySettingsJSON = { [weak self] data in
+            guard let self = self,
+                  let decoded = try? JSONDecoder().decode(CameraSettings.self, from: data) else { return }
+            DispatchQueue.main.async {
+                if decoded.stealthMode != self.stealthMode {
+                    self.setStealthMode(decoded.stealthMode)
+                }
+                self.applyAndSaveSettings(decoded)
+            }
+        }
+
+        webRTC.onResetSettings = { [weak self] in
+            DispatchQueue.main.async {
+                self?.resetToDefaults()
+            }
+        }
+
+        // Restore saved v1.8 user settings if available (otherwise standard 4K 60 FPS @ 50 Mbps!)
+        if let saved = UserDefaults.standard.data(forKey: "com.luminacam.settings.v18"),
+           let decoded = try? JSONDecoder().decode(CameraSettings.self, from: saved) {
+            camera.applySettings(decoded)
+        }
+    }
+
+    func applyAndSaveSettings(_ s: CameraSettings) {
+        camera.applySettings(s)
+        if let data = try? JSONEncoder().encode(s) {
+            UserDefaults.standard.set(data, forKey: "com.luminacam.settings.v18")
+        }
+        pushTelemetry()
+    }
+
+    func resetToDefaults() {
+        var fresh = CameraSettings()
+        fresh.lensId = camera.capabilities.lenses.first(where: { $0.position == "back" })?.id
+            ?? camera.capabilities.lenses.first?.id ?? ""
+        setStealthMode(false)
+        applyAndSaveSettings(fresh)
     }
 
     func start() {
@@ -114,17 +159,12 @@ final class StudioController: ObservableObject {
                 if s.stealthMode != stealthMode {
                     setStealthMode(s.stealthMode)
                 }
-                camera.applySettings(s)
-                pushTelemetry()
+                applyAndSaveSettings(s)
             }
         case "request_keyframe":
             encoder.requestKeyframe()
         case "reset":
-            var fresh = CameraSettings()
-            fresh.lensId = camera.capabilities.lenses.first?.id ?? ""
-            setStealthMode(false)
-            camera.applySettings(fresh)
-            pushTelemetry()
+            resetToDefaults()
         case "get_state":
             pushTelemetry()
         default:
@@ -140,7 +180,7 @@ final class StudioController: ObservableObject {
         }
     }
 
-    func pushTelemetry() {
+    func buildTelemetryPayload() -> TelemetryPayload {
         let rawBat = UIDevice.current.batteryLevel
         let batPct = rawBat >= 0 ? Int(round(rawBat * 100)) : 100
         let batState: String
@@ -152,21 +192,15 @@ final class StudioController: ObservableObject {
         }
 
         let thermal: String
-        let thermalTR: String
         switch ProcessInfo.processInfo.thermalState {
-        case .nominal: thermal = "nominal"; thermalTR = "Normal"
-        case .fair: thermal = "fair"; thermalTR = "Ilık"
-        case .serious: thermal = "serious"; thermalTR = "Sıcak"
-        case .critical: thermal = "critical"; thermalTR = "Kritik"
-        @unknown default: thermal = "nominal"; thermalTR = "Normal"
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "serious"
+        case .critical: thermal = "critical"
+        @unknown default: thermal = "nominal"
         }
 
-        let newBatText = batState == "charging" ? "Şarjda" : (batState == "full" ? "Dolu" : "Pilde")
-        if batteryLevel != batPct { batteryLevel = batPct }
-        if batteryStateText != newBatText { batteryStateText = newBatText }
-        if thermalStateText != thermalTR { thermalStateText = thermalTR }
-
-        let payload = TelemetryPayload(
+        return TelemetryPayload(
             deviceName: UIDevice.current.name,
             model: UIDevice.current.model,
             batteryLevel: batPct,
@@ -176,11 +210,26 @@ final class StudioController: ObservableObject {
             bitrateMbps: camera.settings.bitrateMbps,
             width: camera.currentWidth,
             height: camera.currentHeight,
-            videoClients: server.videoClientCount,
+            videoClients: server.videoClientCount + webRTC.activePeerCount,
             stealthMode: stealthMode,
             settings: camera.settings,
             capabilities: camera.capabilities
         )
+    }
+
+    func pushTelemetry() {
+        let payload = buildTelemetryPayload()
+        let thermalTR: String
+        switch payload.thermalState {
+        case "fair": thermalTR = "Ilık"
+        case "serious": thermalTR = "Sıcak"
+        case "critical": thermalTR = "Kritik"
+        default: thermalTR = "Normal"
+        }
+        let newBatText = payload.batteryState == "charging" ? "Şarjda" : (payload.batteryState == "full" ? "Dolu" : "Pilde")
+        if batteryLevel != payload.batteryLevel { batteryLevel = payload.batteryLevel }
+        if batteryStateText != newBatText { batteryStateText = newBatText }
+        if thermalStateText != thermalTR { thermalStateText = thermalTR }
         server.broadcastTelemetry(payload)
     }
 }
@@ -309,13 +358,14 @@ struct ContentView: View {
     }
 
     private var topHUD: some View {
-        HStack(spacing: 10) {
+        let totalClients = studio.server.videoClientCount + studio.webRTC.activePeerCount
+        return HStack(spacing: 10) {
             // Connection status badge
             HStack(spacing: 7) {
                 Circle()
-                    .fill(studio.server.videoClientCount > 0 ? Color.green : Color.orange)
+                    .fill(totalClients > 0 ? Color.green : Color.orange)
                     .frame(width: 9, height: 9)
-                Text(studio.server.videoClientCount > 0 ? "CANLI AKTARIM" : "BAĞLANTI BEKLENİYOR")
+                Text(studio.webRTC.activePeerCount > 0 ? "WEBRTC CANLI" : (studio.server.videoClientCount > 0 ? "CANLI AKTARIM" : "BAĞLANTI BEKLENİYOR"))
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
             }
             .padding(.horizontal, 12)
@@ -324,7 +374,7 @@ struct ContentView: View {
             .cornerRadius(20)
 
             // Video format pill
-            Text("\(studio.camera.settings.codec.uppercased()) • \(studio.camera.currentWidth)×\(studio.camera.currentHeight) • \(Int(round(studio.camera.actualFps))) FPS • \(Int(studio.camera.settings.bitrateMbps)) Mbps")
+            Text("\(studio.camera.currentWidth)×\(studio.camera.currentHeight) • \(Int(round(studio.camera.actualFps))) FPS • \(Int(studio.camera.settings.bitrateMbps)) Mbps")
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
@@ -333,11 +383,11 @@ struct ContentView: View {
 
             Spacer()
 
-            // IP / USB info pill
+            // OBS WebRTC direct URL pill
             Button(action: { studio.server.refreshIP() }) {
                 HStack(spacing: 6) {
-                    Image(systemName: "cable.connector")
-                    Text("USB veya \(studio.server.localIPAddress):47470")
+                    Image(systemName: "wifi")
+                    Text("OBS: http://\(studio.server.localIPAddress):47473")
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                 }
                 .padding(.horizontal, 12)
@@ -473,49 +523,198 @@ struct OnDeviceSettingsSheet: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("Kamera & Kalite")) {
-                    Picker("Lens", selection: binding(\.lensId)) {
+                Section(header: Text("Kamera & Yayın Kalitesi")) {
+                    Picker("Kamera Lensi", selection: binding(\.lensId)) {
                         ForEach(studio.camera.capabilities.lenses) { lens in
                             Text(lens.name).tag(lens.id)
                         }
                     }
                     Picker("Çözünürlük", selection: binding(\.resolution)) {
-                        Text("720p").tag("720p")
+                        Text("4K Ultra HD (3840×2160)").tag("4k")
                         Text("1080p Full HD").tag("1080p")
-                        Text("4K Ultra HD").tag("4k")
+                        Text("720p HD").tag("720p")
                     }
-                    Picker("FPS", selection: binding(\.fps)) {
-                        Text("30 FPS").tag(30)
+                    Picker("Kare Hızı (FPS)", selection: binding(\.fps)) {
                         Text("60 FPS").tag(60)
+                        Text("30 FPS").tag(30)
                     }
                     VStack(alignment: .leading) {
-                        Text("Bitrate: \(Int(studio.camera.settings.bitrateMbps)) Mbps")
-                        Slider(value: binding(\.bitrateMbps), in: 4...150, step: 2)
+                        Text("Bitrate: \(Int(studio.camera.settings.bitrateMbps)) Mbps (\(Int(studio.camera.settings.bitrateMbps * 1000)) kbps)")
+                        Slider(value: binding(\.bitrateMbps), in: 4...100, step: 2)
+                    }
+                    Picker("TCP Kodek", selection: binding(\.codec)) {
+                        Text("HEVC (H.265)").tag("hevc")
+                        Text("H.264").tag("h264")
                     }
                 }
 
-                Section(header: Text("Kadraj & Özellikler")) {
+                Section(header: Text("Kadraj & Sabitleme")) {
                     VStack(alignment: .leading) {
-                        Text(String(format: "Zoom: %.1fx", studio.camera.settings.zoom))
-                        Slider(value: binding(\.zoom), in: 1.0...max(1.5, studio.camera.capabilities.maxZoomFactor))
+                        Text(String(format: "Dijital Zoom: %.1fx", studio.camera.settings.zoom))
+                        Slider(value: binding(\.zoom), in: 1.0...max(1.5, studio.camera.capabilities.maxZoomFactor), step: 0.1)
                     }
-                    Toggle("Aynala (Yatay)", isOn: binding(\.mirror))
+                    Toggle("Yatay Ayna", isOn: binding(\.mirror))
+                    Toggle("Dikey Çevir", isOn: binding(\.flipVertical))
+                    Picker("Döndürme", selection: binding(\.rotation)) {
+                        Text("0°").tag(0)
+                        Text("90°").tag(90)
+                        Text("180°").tag(180)
+                        Text("270°").tag(270)
+                    }
+                    Picker("Sabitleme", selection: binding(\.stabilization)) {
+                        Text("Kapalı (0 Gecikme)").tag("off")
+                        Text("Standart").tag("standard")
+                        Text("Sinematik").tag("cinematic")
+                    }
+                    Toggle("Kılavuz Izgarası", isOn: binding(\.showGrid))
                     if studio.camera.capabilities.supportsCenterStage {
-                        Toggle("Center Stage (Otomatik Takip)", isOn: binding(\.centerStage))
-                    }
-                    VStack(alignment: .leading) {
-                        Text("Portre Bulanıklığı: %\(Int(studio.camera.settings.portraitBlur * 100))")
-                        Slider(value: binding(\.portraitBlur), in: 0...1)
+                        Toggle("Center Stage", isOn: binding(\.centerStage))
                     }
                 }
 
-                Section(header: Text("Not")) {
-                    Text("ISO, Enstantane, Odak, Beyaz Dengesi, Renk Profilleri ve tüm ince ayarları Windows'taki LuminaCam Studio panelinden canlı yönetebilirsiniz.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
+                Section(header: Text("Pro Pozlama, Odak & Beyaz Dengesi")) {
+                    Picker("Pozlama Modu", selection: binding(\.exposureMode)) {
+                        Text("Otomatik").tag("auto")
+                        Text("Kilitli").tag("locked")
+                        Text("Manuel").tag("manual")
+                    }
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Pozlama Telafisi (EV): %+.1f", studio.camera.settings.exposureBias))
+                        Slider(value: binding(\.exposureBias), in: -2.0...2.0, step: 0.1)
+                    }
+                    if studio.camera.settings.exposureMode == "manual" {
+                        VStack(alignment: .leading) {
+                            Text("Manuel ISO: \(Int(studio.camera.settings.iso))")
+                            Slider(value: binding(\.iso), in: studio.camera.capabilities.minISO...max(studio.camera.capabilities.minISO + 50, studio.camera.capabilities.maxISO), step: 10)
+                        }
+                        VStack(alignment: .leading) {
+                            Text("Enstantane: 1/\(Int(studio.camera.settings.shutterSpeedDenom)) sn")
+                            Slider(value: binding(\.shutterSpeedDenom), in: 24...500, step: 2)
+                        }
+                    }
+
+                    Picker("Odak Modu", selection: binding(\.focusMode)) {
+                        Text("Otomatik").tag("auto")
+                        Text("Kilitli").tag("locked")
+                        Text("Manuel").tag("manual")
+                    }
+                    if studio.camera.settings.focusMode == "manual" {
+                        VStack(alignment: .leading) {
+                            Text(String(format: "Manuel Odak: %.2f", studio.camera.settings.focusPosition))
+                            Slider(value: binding(\.focusPosition), in: 0.0...1.0, step: 0.01)
+                        }
+                    }
+
+                    Picker("Beyaz Dengesi", selection: binding(\.whiteBalanceMode)) {
+                        Text("Otomatik").tag("auto")
+                        Text("Kilitli").tag("locked")
+                        Text("Manuel").tag("manual")
+                    }
+                    if studio.camera.settings.whiteBalanceMode == "manual" {
+                        VStack(alignment: .leading) {
+                            Text("Renk Sıcaklığı: \(Int(studio.camera.settings.wbTemperature)) K")
+                            Slider(value: binding(\.wbTemperature), in: 2500...8000, step: 100)
+                        }
+                        VStack(alignment: .leading) {
+                            Text("Ton (Tint): \(Int(studio.camera.settings.wbTint))")
+                            Slider(value: binding(\.wbTint), in: -150...150, step: 5)
+                        }
+                    }
+                }
+
+                Section(header: Text("Apple Neural Engine AI (iPad Çipinde • %0 PC Yükü)")) {
+                    Picker("Arka Plan Modu", selection: aiBinding(\.backgroundMode)) {
+                        Text("Kapalı").tag("off")
+                        Text("Bulanık (Bokeh)").tag("blur")
+                        Text("Yeşil Perde").tag("greenscreen")
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Bokeh Şiddeti: %\(Int(studio.camera.settings.portraitBlur * 100))")
+                        Slider(value: Binding(
+                            get: { studio.camera.settings.portraitBlur },
+                            set: { val in
+                                var s = studio.camera.settings
+                                s.aiEngine = "ipad"
+                                s.portraitBlur = val
+                                s.backgroundMode = val > 0.005 ? "blur" : "off"
+                                studio.applyAndSaveSettings(s)
+                            }
+                        ), in: 0...1, step: 0.01)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Sanal Stüdyo Işığı: %\(Int(studio.camera.settings.keyLightStrength * 100))")
+                        Slider(value: aiBinding(\.keyLightStrength), in: 0...1, step: 0.02)
+                    }
+                    if studio.camera.settings.keyLightStrength > 0.01 {
+                        VStack(alignment: .leading) {
+                            Text("Işık Sıcaklığı: %\(Int(studio.camera.settings.keyLightWarmth * 100))")
+                            Slider(value: aiBinding(\.keyLightWarmth), in: 0...1, step: 0.02)
+                        }
+                    }
+                    Toggle("Auto Frame (Yüz Takibi)", isOn: aiBinding(\.autoFrame))
+                    if studio.camera.settings.autoFrame {
+                        VStack(alignment: .leading) {
+                            Text("Auto Frame Yakınlaştırma: %\(Int(studio.camera.settings.autoFrameZoom * 100))")
+                            Slider(value: aiBinding(\.autoFrameZoom), in: 0...1, step: 0.02)
+                        }
+                    }
+                    Toggle("Yüz Takipli Vinyet", isOn: aiBinding(\.faceTrackingVignette))
+                }
+
+                Section(header: Text("Renk Profilleri & Görüntü Ayarı")) {
+                    Picker("Renk Profili", selection: binding(\.colorPreset)) {
+                        Text("Doğal (En Hızlı)").tag("natural")
+                        Text("Stüdyo Net").tag("studio")
+                        Text("Sıcak Sinema").tag("warm")
+                        Text("Moody").tag("moody")
+                        Text("Aydınlık").tag("highkey")
+                        Text("Siyah-Beyaz").tag("noir")
+                    }
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Parlaklık: %+.2f", studio.camera.settings.brightness))
+                        Slider(value: binding(\.brightness), in: -0.4...0.4, step: 0.02)
+                    }
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Kontrast: %.2f", studio.camera.settings.contrast))
+                        Slider(value: binding(\.contrast), in: 0.5...1.8, step: 0.02)
+                    }
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Doygunluk: %.2f", studio.camera.settings.saturation))
+                        Slider(value: binding(\.saturation), in: 0.0...2.0, step: 0.02)
+                    }
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Metal Keskinlik: %.2f", studio.camera.settings.sharpness))
+                        Slider(value: binding(\.sharpness), in: 0.0...2.0, step: 0.05)
+                    }
+                    VStack(alignment: .leading) {
+                        Text(String(format: "Sıcaklık: %+.2f", studio.camera.settings.warmth))
+                        Slider(value: binding(\.warmth), in: -1.0...1.0, step: 0.04)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Vinyet: %\(Int(studio.camera.settings.vignette * 100))")
+                        Slider(value: binding(\.vignette), in: 0.0...1.0, step: 0.02)
+                    }
+                }
+
+                Section(header: Text("OBS Bağlantısı & Güç")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("OBS Tarayıcı Kaynağı (WebRTC):").font(.caption).foregroundColor(.secondary)
+                        Text("http://\(studio.server.localIPAddress):47473").font(.system(.footnote, design: .monospaced))
+                        Text("PC Web Kontrol Paneli (Python'suz):").font(.caption).foregroundColor(.secondary).padding(.top, 4)
+                        Text("http://\(studio.server.localIPAddress):47473/panel").font(.system(.footnote, design: .monospaced))
+                    }
+                    Button("Ekranı Karart (Pil Tasarrufu %0)") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            studio.setStealthMode(true)
+                        }
+                    }
+                    Button("Standartlara Sıfırla (4K 60 FPS • 50 Mbps)", role: .destructive) {
+                        studio.resetToDefaults()
+                    }
                 }
             }
-            .navigationTitle("LuminaCam Ayarları")
+            .navigationTitle("LuminaCam Pro Ayarlar")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Tamam") { dismiss() }
@@ -530,8 +729,19 @@ struct OnDeviceSettingsSheet: View {
             set: { newValue in
                 var s = studio.camera.settings
                 s[keyPath: keyPath] = newValue
-                studio.camera.applySettings(s)
-                studio.pushTelemetry()
+                studio.applyAndSaveSettings(s)
+            }
+        )
+    }
+
+    private func aiBinding<T>(_ keyPath: WritableKeyPath<CameraSettings, T>) -> Binding<T> {
+        Binding(
+            get: { studio.camera.settings[keyPath: keyPath] },
+            set: { newValue in
+                var s = studio.camera.settings
+                s.aiEngine = "ipad"
+                s[keyPath: keyPath] = newValue
+                studio.applyAndSaveSettings(s)
             }
         )
     }

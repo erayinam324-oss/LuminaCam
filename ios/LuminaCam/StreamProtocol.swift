@@ -22,12 +22,12 @@ struct CameraCapabilities: Codable, Equatable {
 }
 
 struct CameraSettings: Codable, Equatable {
-    // Format & Transport
+    // Format & Transport (Default: 4K 60 FPS @ 50 Mbps = 50000 kbps!)
     var lensId: String = ""
     var codec: String = "hevc"       // "hevc" (H.265) or "h264"
-    var resolution: String = "1080p" // "720p", "1080p", "4k"
+    var resolution: String = "4k"    // "720p", "1080p", "4k"
     var fps: Int = 60                // 30, 60
-    var bitrateMbps: Double = 18.0   // 4.0 - 60.0 (HEVC needs ~half of H.264!)
+    var bitrateMbps: Double = 50.0   // 4.0 - 150.0 (50 Mbps = 50000 kbps standard!)
 
     // Framing
     var zoom: Double = 1.0
@@ -53,7 +53,7 @@ struct CameraSettings: Codable, Equatable {
     var wbTint: Float = 0                 // -150 .. 150
 
     // Portrait & Broadcast AI + Color Grading (Metal GPU / Apple Neural Engine)
-    var aiEngine: String = "pc"            // "pc" (AMD RX 9060 XT DirectML) or "ipad" (Apple Neural Engine)
+    var aiEngine: String = "ipad"          // "ipad" (Apple Neural Engine) or "pc" (AMD RX 9060 XT DirectML)
     var backgroundMode: String = "off"     // "off", "blur", "greenscreen", "image"
     var portraitBlur: Double = 0.0         // 0.0 (off) .. 1.0 (strong bokeh)
     var keyLightStrength: Double = 0.0     // 0.0 .. 1.0 (Virtual Key Light)
