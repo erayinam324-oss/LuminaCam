@@ -158,7 +158,7 @@ class LuminaStudioCore:
         self.pc_bitrate_mbps = 0.0
         self.decoded_width = 0
         self.decoded_height = 0
-        self.active_codec = "h264"
+        self.active_codec = "hevc"
 
         self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.telemetry: Dict[str, Any] = {}
@@ -973,9 +973,22 @@ def create_app() -> web.Application:
     return app
 
 
+def _is_already_running(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+
 def main() -> None:
     port = int(os.environ.get("LUMINACAM_PORT", "47475"))
     url = f"http://127.0.0.1:{port}"
+    if _is_already_running(port):
+        print(f"LuminaCam Studio zaten çalışıyor -> {url} açılıyor...")
+        if "--no-browser" not in sys.argv:
+            webbrowser.open(url)
+        return
     print("=" * 56)
     print(f"  LuminaCam Studio başlatıldı -> {url}")
     print(f"  OBS Clean Feed URL          -> {url}/obs")
