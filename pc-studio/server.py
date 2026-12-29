@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import io
 import json
 import math
@@ -443,10 +444,51 @@ class LuminaStudioCore:
     def _video_loop(self) -> None:
         while not self._stop_event.is_set():
             sock: Optional[socket.socket] = None
+            reader_stop = threading.Event()
+            packet_q: collections.deque = collections.deque()
+            q_cond = threading.Condition()
+
+            def _reader_worker(s: socket.socket) -> None:
+                try:
+                    while not self._stop_event.is_set() and not reader_stop.is_set():
+                        hdr = self._recv_exact(s, 12)
+                        if hdr is None:
+                            break
+                        if hdr[:4] != MAGIC:
+                            continue
+                        ftype = hdr[4]
+                        flags = hdr[5]
+                        payload_len = struct.unpack(">I", hdr[8:12])[0]
+                        if payload_len == 0 or payload_len > 25_000_000:
+                            continue
+                        payload = self._recv_exact(s, payload_len)
+                        if payload is None:
+                            break
+                        if ftype != 0x01:
+                            continue
+                        is_keyframe = bool(flags & 0x01)
+                        with q_cond:
+                            # Never allow latency to build up: if queue exceeds 4 frames, flush cleanly to next keyframe
+                            if len(packet_q) >= 4:
+                                if is_keyframe:
+                                    packet_q.clear()
+                                    packet_q.append((payload, True))
+                                else:
+                                    packet_q.clear()
+                                    packet_q.append((None, False))  # sentinel: drop until next clean IDR keyframe
+                            else:
+                                packet_q.append((payload, is_keyframe))
+                            q_cond.notify()
+                finally:
+                    reader_stop.set()
+                    with q_cond:
+                        q_cond.notify_all()
+
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
+                # Keep TCP receive buffer modest (512 KB) so stale multi-second video can never accumulate
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
                 sock.settimeout(3.0)
                 sock.connect((self.target_host, VIDEO_PORT))
                 sock.settimeout(1.0)
@@ -456,31 +498,47 @@ class LuminaStudioCore:
                 self.notify_ui()
 
                 codec = av.CodecContext.create("h264", "r")
-                codec.thread_type = "SLICE"
+                codec.thread_type = "AUTO"
+                codec.thread_count = 6
                 codec.flags |= av.codec.context.Flags.low_delay
                 codec.flags2 |= av.codec.context.Flags2.fast
+
+                reader_thread = threading.Thread(target=_reader_worker, args=(sock,), daemon=True)
+                reader_thread.start()
 
                 frames = 0
                 bytes_acc = 0
                 t0 = time.monotonic()
+                wait_for_keyframe = True
+                last_kf_req = 0.0
 
-                while not self._stop_event.is_set():
-                    hdr = self._recv_exact(sock, 12)
-                    if hdr is None:
-                        break
-                    if hdr[:4] != MAGIC:
-                        continue
-                    ftype = hdr[4]
-                    payload_len = struct.unpack(">I", hdr[8:12])[0]
-                    if payload_len == 0 or payload_len > 25_000_000:
-                        continue
-                    payload = self._recv_exact(sock, payload_len)
+                while not self._stop_event.is_set() and not reader_stop.is_set():
+                    with q_cond:
+                        while not packet_q and not reader_stop.is_set() and not self._stop_event.is_set():
+                            q_cond.wait(timeout=0.5)
+                        if not packet_q:
+                            continue
+                        payload, is_keyframe = packet_q.popleft()
+
                     if payload is None:
-                        break
-                    if ftype != 0x01:
+                        # Queue was flushed due to burst; wait for a clean IDR keyframe to prevent ghosting
+                        wait_for_keyframe = True
+                        now_req = time.monotonic()
+                        if now_req - last_kf_req > 0.35:
+                            last_kf_req = now_req
+                            self.send_control({"action": "request_keyframe"})
                         continue
 
-                    bytes_acc += payload_len
+                    if wait_for_keyframe:
+                        if not is_keyframe:
+                            now_req = time.monotonic()
+                            if now_req - last_kf_req > 0.5:
+                                last_kf_req = now_req
+                                self.send_control({"action": "request_keyframe"})
+                            continue
+                        wait_for_keyframe = False
+
+                    bytes_acc += len(payload)
                     try:
                         packet = av.Packet(payload)
                         decoded_frames = codec.decode(packet)
@@ -488,6 +546,9 @@ class LuminaStudioCore:
                             self._push_av_frame(frame)
                             frames += 1
                     except Exception:
+                        # Any corrupt/missing-reference packet -> resync on next clean IDR (zero ghosting!)
+                        wait_for_keyframe = True
+                        self.send_control({"action": "request_keyframe"})
                         continue
 
                     now = time.monotonic()
@@ -499,12 +560,15 @@ class LuminaStudioCore:
                         bytes_acc = 0
                         t0 = now
                         self.notify_ui()
+                reader_stop.set()
+                reader_thread.join(timeout=1.0)
             except Exception as exc:
                 self.connected = False
                 self.status_message = f"Yeniden bağlanılıyor ({self.target_host})... {exc}"
                 self.notify_ui()
                 time.sleep(1.5)
             finally:
+                reader_stop.set()
                 if sock:
                     try:
                         sock.close()

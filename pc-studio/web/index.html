@@ -649,6 +649,11 @@ function syncUI(data) {
   document.getElementById('cStealth').checked = !!s.stealthMode;
   document.getElementById('stabSelect').value = s.stabilization || 'off';
   document.getElementById('stealthQuickBtn').className = s.stealthMode ? 'btn btn-primary' : 'btn';
+
+  if (s.bitrateMbps !== undefined && document.activeElement.id !== 'sBitrate') {
+    document.getElementById('sBitrate').value = s.bitrateMbps;
+    document.getElementById('vBitrate').textContent = Math.round(s.bitrateMbps) + ' Mbps';
+  }
 }
 
 async function loadUserPresets() {
