@@ -184,9 +184,9 @@
     </div>
 
     <div class="conn-bar">
-      <button id="modeUsb" class="seg-btn active" onclick="setConnMode('usb')">USB-C Kablo</button>
-      <button id="modeWifi" class="seg-btn" onclick="setConnMode('wifi')">Wi-Fi</button>
-      <input id="hostInput" class="ip-input" placeholder="192.168.1.x" style="display:none;" />
+      <button id="modeUsb" class="seg-btn" onclick="setConnMode('usb')">USB-C Kablo</button>
+      <button id="modeWifi" class="seg-btn active" onclick="setConnMode('wifi')">Wi-Fi</button>
+      <input id="hostInput" class="ip-input" placeholder="192.168.1.7" value="192.168.1.7" />
       <button id="connectBtn" class="btn btn-primary" onclick="toggleConnect()">Bağlan</button>
     </div>
 
@@ -496,7 +496,7 @@
 <script>
 let ws = null;
 let state = { connected: false, connectionMode: 'usb', virtualCamEnabled: false, testPattern: false, settings: {} };
-let connMode = 'usb';
+let connMode = 'wifi';
 let throttleTimer = null;
 let pendingPatch = {};
 

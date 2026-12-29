@@ -159,6 +159,7 @@ class LuminaStudioCore:
         self.decoded_width = 0
         self.decoded_height = 0
         self.active_codec = "hevc"
+        self._reset_decoder_flag = False
 
         self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.telemetry: Dict[str, Any] = {}
@@ -628,6 +629,7 @@ class LuminaStudioCore:
                 t0 = time.monotonic()
                 wait_for_keyframe = True
                 last_kf_req = 0.0
+                last_param_prefix = b""
 
                 while not self._stop_event.is_set() and not reader_stop.is_set():
                     with q_cond:
@@ -641,6 +643,7 @@ class LuminaStudioCore:
                         current_codec_name = frame_codec
                         self.active_codec = frame_codec
                         codec = _make_decoder(current_codec_name)
+                        last_param_prefix = b""
                         wait_for_keyframe = True
                         self.send_control({"action": "request_keyframe"})
                         self.notify_ui()
@@ -662,6 +665,14 @@ class LuminaStudioCore:
                                 self.send_control({"action": "request_keyframe"})
                             continue
                         wait_for_keyframe = False
+
+                    # Recreate hardware AMF decoder safely whenever SPS/VPS changes (resolution/lens switch)
+                    if is_keyframe:
+                        param_prefix = payload[:64]
+                        if self._reset_decoder_flag or (last_param_prefix and param_prefix != last_param_prefix):
+                            self._reset_decoder_flag = False
+                            codec = _make_decoder(current_codec_name)
+                        last_param_prefix = param_prefix
 
                     bytes_acc += len(payload)
                     try:
@@ -764,6 +775,8 @@ class LuminaStudioCore:
                 return False
 
     def update_settings(self, patch: Dict[str, Any]) -> None:
+        if any(k in patch for k in ("resolution", "lensId", "rotation", "codec")):
+            self._reset_decoder_flag = True
         self.settings.update(patch)
         self.send_control({"action": "set_settings", "settings": self.settings})
         self.notify_ui()
