@@ -30,16 +30,13 @@ final class WebRTCServer: ObservableObject {
     private var peersLock = os_unfair_lock()
     private var peers: [UUID: PeerSession] = [:]
 
-    private var frameBusyLock = os_unfair_lock()
-    private var frameBusy: Bool = false
-
     private let factory: RTCPeerConnectionFactory
     private let videoSource: RTCVideoSource
     private let videoCapturer: RTCVideoCapturer
     private let videoTrack: RTCVideoTrack
 
     private var targetFps: Int = 60
-    private var targetBitrateMbps: Double = 50.0 // 50,000 kbps standard!
+    private var targetBitrateMbps: Double = 50.0 // 50,000 kbps ceiling (smooth adaptive ramp!)
 
     private final class PeerSession: NSObject, RTCPeerConnectionDelegate {
         let id = UUID()
@@ -134,25 +131,10 @@ final class WebRTCServer: ObservableObject {
 
     func pushFrame(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime) {
         if !hasActivePeers { return }
-        // Non-blocking drop-if-busy guard: frames NEVER pile up in queue -> locked 60 FPS & ~25ms latency!
-        os_unfair_lock_lock(&frameBusyLock)
-        if frameBusy {
-            os_unfair_lock_unlock(&frameBusyLock)
-            return
-        }
-        frameBusy = true
-        os_unfair_lock_unlock(&frameBusyLock)
-
         let tsSec = CMTimeGetSeconds(presentationTimeStamp)
         let tsNs = Int64((tsSec.isFinite ? tsSec : CFAbsoluteTimeGetCurrent()) * 1_000_000_000.0)
         frameQueue.async { [weak self] in
-            guard let self = self else { return }
-            defer {
-                os_unfair_lock_lock(&self.frameBusyLock)
-                self.frameBusy = false
-                os_unfair_lock_unlock(&self.frameBusyLock)
-            }
-            guard self.hasActivePeers else { return }
+            guard let self = self, self.hasActivePeers else { return }
             let rtcBuf = RTCCVPixelBuffer(pixelBuffer: pixelBuffer)
             let frame = RTCVideoFrame(buffer: rtcBuf, rotation: ._0, timeStampNs: tsNs)
             self.videoSource.capturer(self.videoCapturer, didCapture: frame)
@@ -162,24 +144,23 @@ final class WebRTCServer: ObservableObject {
     private func applySenderLimits(_ sender: RTCRtpSender) {
         let params = sender.parameters
         let maxBps = Int(targetBitrateMbps * 1_000_000.0)
-        let minBps = Int(min(targetBitrateMbps * 0.4, 15.0) * 1_000_000.0)
-        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        // Never force maintainResolution (drops FPS to 4-5!) and never force high minBitrate (causes UDP buffer overflow!).
+        // Maintain smooth 60 FPS like v1.7 while allowing bitrate to ramp cleanly up to 50 Mbps!
+        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
         for enc in params.encodings {
             enc.maxBitrateBps = NSNumber(value: maxBps)
-            enc.minBitrateBps = NSNumber(value: minBps)
+            enc.minBitrateBps = NSNumber(value: 2_000_000)
             enc.maxFramerate = NSNumber(value: targetFps)
         }
         sender.parameters = params
     }
 
-    /// Injects b=AS and x-google-*-bitrate right into SDP so WebRTC locks immediately onto 50,000 kbps (zero blurry ramp-up!)
-    private static func injectBitrateIntoSDP(_ sdp: String, maxKbps: Int) -> String {
+    /// Sets ONLY the upper bitrate ceiling (b=AS) without forcing x-google-min-bitrate (prevents UDP overflow & 4-5 FPS stalls!)
+    private static func setSDPMaxBitrate(_ sdp: String, maxKbps: Int) -> String {
         let clampedMax = max(4000, min(100000, maxKbps))
-        let startKbps = max(4000, min(clampedMax, clampedMax / 2))
-        let minKbps = max(3000, min(startKbps, clampedMax / 4))
         let lines = sdp.components(separatedBy: "\r\n")
         var out: [String] = []
-        out.reserveCapacity(lines.count + 4)
+        out.reserveCapacity(lines.count + 2)
         var inVideo = false
 
         for line in lines {
@@ -194,10 +175,6 @@ final class WebRTCServer: ObservableObject {
             if inVideo && line.hasPrefix("c=IN ") {
                 out.append(line)
                 out.append("b=AS:\(clampedMax)")
-                continue
-            }
-            if inVideo && line.hasPrefix("a=fmtp:") && !line.contains("x-google-max-bitrate") {
-                out.append("\(line);x-google-start-bitrate=\(startKbps);x-google-min-bitrate=\(minKbps);x-google-max-bitrate=\(clampedMax)")
                 continue
             }
             out.append(line)
@@ -368,13 +345,29 @@ final class WebRTCServer: ObservableObject {
             }
 
             os_unfair_lock_lock(&self.peersLock)
+            // Keep at most 1 previous active peer so stale/reloaded tabs never spin up 3+ parallel 4K encoders!
+            if self.peers.count >= 2 {
+                let oldest = Array(self.peers.values)
+                self.peers.removeAll()
+                os_unfair_lock_unlock(&self.peersLock)
+                oldest.forEach { $0.pc.close() }
+                os_unfair_lock_lock(&self.peersLock)
+            }
             self.peers[session.id] = session
             let count = self.peers.count
             os_unfair_lock_unlock(&self.peersLock)
             DispatchQueue.main.async { self.activePeerCount = count }
 
-            let tunedOffer = Self.injectBitrateIntoSDP(offerSdp, maxKbps: maxKbps)
-            let remoteDesc = RTCSessionDescription(type: .offer, sdp: tunedOffer)
+            // Auto-clean peers that fail to connect within 8 seconds
+            self.signalingQueue.asyncAfter(deadline: .now() + 8.0) { [weak self, weak session] in
+                guard let self = self, let s = session else { return }
+                let st = s.pc.iceConnectionState
+                if st == .new || st == .checking || st == .failed || st == .disconnected || st == .closed {
+                    self.removePeer(s.id)
+                }
+            }
+
+            let remoteDesc = RTCSessionDescription(type: .offer, sdp: offerSdp)
             pc.setRemoteDescription(remoteDesc) { [weak self] err in
                 guard let self = self, err == nil else {
                     self?.removePeer(session.id)
@@ -387,11 +380,11 @@ final class WebRTCServer: ObservableObject {
                         completion(nil)
                         return
                     }
-                    let tunedAnswerSdp = Self.injectBitrateIntoSDP(answer.sdp, maxKbps: maxKbps)
+                    let tunedAnswerSdp = Self.setSDPMaxBitrate(answer.sdp, maxKbps: maxKbps)
                     let tunedAnswer = RTCSessionDescription(type: .answer, sdp: tunedAnswerSdp)
                     session.onGatheringComplete = { [weak pc] in
                         let finalSdp = pc?.localDescription?.sdp ?? tunedAnswerSdp
-                        completion(Self.injectBitrateIntoSDP(finalSdp, maxKbps: maxKbps))
+                        completion(Self.setSDPMaxBitrate(finalSdp, maxKbps: maxKbps))
                     }
                     pc.setLocalDescription(tunedAnswer) { [weak self] err3 in
                         guard let self = self, err3 == nil else {
@@ -433,9 +426,7 @@ final class WebRTCServer: ObservableObject {
     if (showHud) document.getElementById('hud').style.display = 'block';
     let pc = null, retryTimer = null, statTimer = null, lastBytes = 0, lastTs = 0;
 
-    function tuneSdp(sdp, maxKbps) {
-      const startKbps = Math.max(4000, Math.min(maxKbps, Math.round(maxKbps / 2)));
-      const minKbps = Math.max(3000, Math.min(startKbps, Math.round(maxKbps / 4)));
+    function setMaxAs(sdp, maxKbps) {
       const lines = sdp.split('\\r\\n');
       const out = [];
       let inV = false;
@@ -443,10 +434,6 @@ final class WebRTCServer: ObservableObject {
         if (l.startsWith('m=')) { inV = l.startsWith('m=video'); out.push(l); continue; }
         if (inV && l.startsWith('b=AS:')) continue;
         if (inV && l.startsWith('c=IN ')) { out.push(l); out.push('b=AS:' + maxKbps); continue; }
-        if (inV && l.startsWith('a=fmtp:') && !l.includes('x-google-max-bitrate')) {
-          out.push(l + ';x-google-start-bitrate=' + startKbps + ';x-google-min-bitrate=' + minKbps + ';x-google-max-bitrate=' + maxKbps);
-          continue;
-        }
         out.push(l);
       }
       return out.join('\\r\\n');
@@ -486,7 +473,7 @@ final class WebRTCServer: ObservableObject {
         };
 
         const offer = await pc.createOffer();
-        await pc.setLocalDescription({ type: 'offer', sdp: tuneSdp(offer.sdp, MAX_KBPS) });
+        await pc.setLocalDescription(offer);
 
         await new Promise((resolve) => {
           if (pc.iceGatheringState === 'complete') return resolve();
@@ -499,11 +486,11 @@ final class WebRTCServer: ObservableObject {
         const resp = await fetch('/offer', {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain' },
-          body: tuneSdp(pc.localDescription.sdp, MAX_KBPS)
+          body: pc.localDescription.sdp
         });
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const answerSdp = await resp.text();
-        await pc.setRemoteDescription({ type: 'answer', sdp: tuneSdp(answerSdp, MAX_KBPS) });
+        await pc.setRemoteDescription({ type: 'answer', sdp: setMaxAs(answerSdp, MAX_KBPS) });
 
         if (showHud) {
           statTimer = setInterval(async () => {
@@ -516,7 +503,7 @@ final class WebRTCServer: ObservableObject {
                 if (lastTs && now > lastTs) mbps = ((r.bytesReceived - lastBytes) * 8) / ((now - lastTs) * 1000);
                 lastBytes = r.bytesReceived; lastTs = now;
                 document.getElementById('hud').textContent =
-                  `${r.frameWidth||0}x${r.frameHeight||0} | ${Math.round(r.framesPerSecond||0)} FPS | ${mbps.toFixed(1)} Mbps`;
+                  `${r.frameWidth||0}x${r.frameHeight||0} | ${Math.round(r.framesPerSecond||0)} FPS | ${mbps.toFixed(1)} Mbps | lost:${r.packetsLost||0} | ${r.decoderImplementation||''}`;
               }
             });
           }, 1000);
