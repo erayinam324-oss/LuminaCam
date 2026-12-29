@@ -117,7 +117,7 @@ final class WebRTCServer: ObservableObject {
         signalingQueue.async { [weak self] in
             guard let self = self else { return }
             self.targetFps = max(15, min(60, fps))
-            self.targetBitrateMbps = max(4.0, min(100.0, bitrateMbps))
+            self.targetBitrateMbps = max(4.0, min(50.0, bitrateMbps))
             os_unfair_lock_lock(&self.peersLock)
             let currentPeers = Array(self.peers.values)
             os_unfair_lock_unlock(&self.peersLock)
@@ -144,42 +144,15 @@ final class WebRTCServer: ObservableObject {
     private func applySenderLimits(_ sender: RTCRtpSender) {
         let params = sender.parameters
         let maxBps = Int(targetBitrateMbps * 1_000_000.0)
-        // Never force maintainResolution (drops FPS to 4-5!) and never force high minBitrate (causes UDP buffer overflow!).
-        // Maintain smooth 60 FPS like v1.7 while allowing bitrate to ramp cleanly up to 50 Mbps!
-        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
+        let minBps = Int(min(targetBitrateMbps * 0.5, 4.0) * 1_000_000.0)
+        // DISABLED: never silently drop resolution to 640p AND never throttle FPS to 4-5!
+        params.degradationPreference = NSNumber(value: RTCDegradationPreference.disabled.rawValue)
         for enc in params.encodings {
             enc.maxBitrateBps = NSNumber(value: maxBps)
-            enc.minBitrateBps = NSNumber(value: 2_000_000)
+            enc.minBitrateBps = NSNumber(value: minBps)
             enc.maxFramerate = NSNumber(value: targetFps)
         }
         sender.parameters = params
-    }
-
-    /// Sets ONLY the upper bitrate ceiling (b=AS) without forcing x-google-min-bitrate (prevents UDP overflow & 4-5 FPS stalls!)
-    private static func setSDPMaxBitrate(_ sdp: String, maxKbps: Int) -> String {
-        let clampedMax = max(4000, min(100000, maxKbps))
-        let lines = sdp.components(separatedBy: "\r\n")
-        var out: [String] = []
-        out.reserveCapacity(lines.count + 2)
-        var inVideo = false
-
-        for line in lines {
-            if line.hasPrefix("m=") {
-                inVideo = line.hasPrefix("m=video")
-                out.append(line)
-                continue
-            }
-            if inVideo && line.hasPrefix("b=AS:") {
-                continue
-            }
-            if inVideo && line.hasPrefix("c=IN ") {
-                out.append(line)
-                out.append("b=AS:\(clampedMax)")
-                continue
-            }
-            out.append(line)
-        }
-        return out.joined(separator: "\r\n")
     }
 
     private func removePeer(_ id: UUID) {
@@ -380,13 +353,10 @@ final class WebRTCServer: ObservableObject {
                         completion(nil)
                         return
                     }
-                    let tunedAnswerSdp = Self.setSDPMaxBitrate(answer.sdp, maxKbps: maxKbps)
-                    let tunedAnswer = RTCSessionDescription(type: .answer, sdp: tunedAnswerSdp)
                     session.onGatheringComplete = { [weak pc] in
-                        let finalSdp = pc?.localDescription?.sdp ?? tunedAnswerSdp
-                        completion(Self.setSDPMaxBitrate(finalSdp, maxKbps: maxKbps))
+                        completion(pc?.localDescription?.sdp)
                     }
-                    pc.setLocalDescription(tunedAnswer) { [weak self] err3 in
+                    pc.setLocalDescription(answer) { [weak self] err3 in
                         guard let self = self, err3 == nil else {
                             self?.removePeer(session.id)
                             completion(nil)
@@ -490,7 +460,7 @@ final class WebRTCServer: ObservableObject {
         });
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const answerSdp = await resp.text();
-        await pc.setRemoteDescription({ type: 'answer', sdp: setMaxAs(answerSdp, MAX_KBPS) });
+        await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
         if (showHud) {
           statTimer = setInterval(async () => {
