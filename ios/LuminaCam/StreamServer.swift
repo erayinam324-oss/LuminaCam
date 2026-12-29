@@ -37,7 +37,7 @@ final class StreamServer: ObservableObject {
             return crc
         }
 
-        private mutating func makePsiPacket(pid: UInt16, section: [UInt8], cc: inout UInt8) -> [UInt8] {
+        private static func makePsiPacket(pid: UInt16, section: [UInt8], cc: inout UInt8) -> [UInt8] {
             let cur = cc
             cc = (cc + 1) & 0x0F
             var pkt = [UInt8](repeating: 0xFF, count: 188)
@@ -70,8 +70,8 @@ final class StreamServer: ObservableObject {
                     0xE1, 0x00, 0xF0, 0x00,
                     stype, 0xE1, 0x00, 0xF0, 0x00
                 ]
-                out.append(contentsOf: makePsiPacket(pid: 0x0000, section: pat, cc: &ccPat))
-                out.append(contentsOf: makePsiPacket(pid: 0x1000, section: pmt, cc: &ccPmt))
+                out.append(contentsOf: Self.makePsiPacket(pid: 0x0000, section: pat, cc: &ccPat))
+                out.append(contentsOf: Self.makePsiPacket(pid: 0x1000, section: pmt, cc: &ccPmt))
             }
 
             let p = pts90k & 0x1FFFFFFFF
@@ -91,12 +91,13 @@ final class StreamServer: ObservableObject {
             let total = pes.count
             var off = 0
             var first = true
+            var vidCC = ccVid
 
             pes.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
                 while off < total {
-                    let curCC = ccVid
-                    ccVid = (ccVid + 1) & 0x0F
+                    let curCC = vidCC
+                    vidCC = (vidCC + 1) & 0x0F
                     let pusi: UInt8 = first ? 0x40 : 0x00
                     let rem = total - off
 
@@ -149,6 +150,7 @@ final class StreamServer: ObservableObject {
                     first = false
                 }
             }
+            ccVid = vidCC
             return out
         }
     }
