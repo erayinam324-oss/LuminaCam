@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Network
 import UIKit
 
@@ -6,16 +7,144 @@ final class StreamServer: ObservableObject {
     static let videoPort: UInt16 = 47470
     static let controlPort: UInt16 = 47471
     static let obsTsPort: UInt16 = 47472
+    static let obsUdpPort: UInt16 = 47474
 
     @Published var videoClientCount: Int = 0
     @Published var controlClientCount: Int = 0
     @Published var localIPAddress: String = "Wi-Fi / USB"
     @Published var isRunning: Bool = false
+    @Published var udpEnabled: Bool = true
+    @Published var udpTargetHost: String = "192.168.1.2"
+
+    var udpStreamingActive: Bool {
+        os_unfair_lock_lock(&udpStateLock)
+        let active = udpEnabledFlag && udpFd >= 0
+        os_unfair_lock_unlock(&udpStateLock)
+        return active
+    }
 
     private let networkQueue = DispatchQueue(label: "com.luminacam.network", qos: .userInteractive)
     private var videoListener: NWListener?
     private var controlListener: NWListener?
     private var obsTsListener: NWListener?
+
+    private var udpStateLock = os_unfair_lock()
+    private var udpEnabledFlag: Bool = true
+    private var udpHostStr: String = "192.168.1.2"
+    private var udpFd: Int32 = -1
+    private var udpAddr = sockaddr_in()
+    private var udpMuxer = MiniTSMuxer()
+    private var udpStartTime: CFAbsoluteTime = 0
+    private var udpLastPts: UInt64 = 0
+    private var udpNeedsKeyframe: Bool = true
+
+    init() {
+        let savedEnabled = UserDefaults.standard.object(forKey: "com.luminacam.udpEnabled") as? Bool ?? true
+        let savedHost = UserDefaults.standard.string(forKey: "com.luminacam.udpHost") ?? "192.168.1.2"
+        self.udpEnabled = savedEnabled
+        self.udpTargetHost = savedHost
+        self.udpEnabledFlag = savedEnabled
+        self.udpHostStr = savedHost
+    }
+
+    func configureUDP(enabled: Bool, host: String) {
+        let clean = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalHost = clean.isEmpty ? "192.168.1.2" : clean
+        UserDefaults.standard.set(enabled, forKey: "com.luminacam.udpEnabled")
+        UserDefaults.standard.set(finalHost, forKey: "com.luminacam.udpHost")
+        DispatchQueue.main.async {
+            self.udpEnabled = enabled
+            self.udpTargetHost = finalHost
+        }
+        networkQueue.async { [weak self] in
+            guard let self = self else { return }
+            os_unfair_lock_lock(&self.udpStateLock)
+            self.udpEnabledFlag = enabled
+            self.udpHostStr = finalHost
+            os_unfair_lock_unlock(&self.udpStateLock)
+            self.setupUdpSocketLocked()
+            if enabled {
+                self.onRequestKeyframe?()
+            }
+        }
+    }
+
+    private func closeUdpSocketLocked() {
+        os_unfair_lock_lock(&udpStateLock)
+        if udpFd >= 0 {
+            Darwin.close(udpFd)
+            udpFd = -1
+        }
+        os_unfair_lock_unlock(&udpStateLock)
+    }
+
+    private func setupUdpSocketLocked() {
+        closeUdpSocketLocked()
+        os_unfair_lock_lock(&udpStateLock)
+        let enabled = udpEnabledFlag
+        let host = udpHostStr
+        os_unfair_lock_unlock(&udpStateLock)
+        guard enabled else { return }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = Self.obsUdpPort.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return }
+
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        var sndBuf: Int32 = 2 * 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        os_unfair_lock_lock(&udpStateLock)
+        self.udpAddr = addr
+        self.udpFd = fd
+        self.udpNeedsKeyframe = true
+        self.udpStartTime = 0
+        self.udpLastPts = 0
+        self.udpMuxer = MiniTSMuxer()
+        os_unfair_lock_unlock(&udpStateLock)
+    }
+
+    private func sendUdpMpegTSLocked(annexB: Data, isKeyframe: Bool, isHEVC: Bool) {
+        os_unfair_lock_lock(&udpStateLock)
+        let enabled = udpEnabledFlag
+        let fd = udpFd
+        var addr = udpAddr
+        os_unfair_lock_unlock(&udpStateLock)
+        guard enabled, fd >= 0 else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if udpNeedsKeyframe {
+            if !isKeyframe { return }
+            udpNeedsKeyframe = false
+            udpStartTime = now
+            udpLastPts = 0
+        }
+        let rawPts = UInt64(max(0.0, (now - udpStartTime) * 90000.0))
+        let pts90k = udpLastPts == 0 ? rawPts : max(udpLastPts + 150, rawPts)
+        udpLastPts = pts90k
+
+        let tsData = udpMuxer.muxFrame(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe, isHEVC: isHEVC)
+        let chunkSize = 1316 // 7 x 188-byte MPEG-TS packets (broadcast MTU standard, 0 IP fragmentation!)
+        let total = tsData.count
+        tsData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var off = 0
+            while off < total {
+                let len = min(chunkSize, total - off)
+                withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(fd, base.advanced(by: off), len, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                off += len
+            }
+        }
+    }
 
     private struct MiniTSMuxer {
         private var ccPat: UInt8 = 0
@@ -194,6 +323,7 @@ final class StreamServer: ObservableObject {
             self.startVideoListenerLocked()
             self.startControlListenerLocked()
             self.startObsTsListenerLocked()
+            self.setupUdpSocketLocked()
             let ip = Self.getWiFiIPAddress() ?? "USB / Yerel Ağ"
             DispatchQueue.main.async {
                 self.localIPAddress = ip
@@ -208,6 +338,7 @@ final class StreamServer: ObservableObject {
             self.videoListener?.cancel()
             self.controlListener?.cancel()
             self.obsTsListener?.cancel()
+            self.closeUdpSocketLocked()
             self.videoListener = nil
             self.controlListener = nil
             self.obsTsListener = nil
@@ -373,7 +504,8 @@ final class StreamServer: ObservableObject {
             guard let self = self else { return }
             let hasStudio = !self.videoClients.isEmpty
             let hasObs = !self.obsTsClients.isEmpty
-            guard hasStudio || hasObs else { return }
+            let hasUdp = self.udpStreamingActive
+            guard hasStudio || hasObs || hasUdp else { return }
 
             for client in self.videoClients.values {
                 // Zero-ghosting rule: if a client ever dropped a frame, NEVER send P-frames until a clean IDR keyframe arrives
@@ -404,39 +536,44 @@ final class StreamServer: ObservableObject {
                 })
             }
 
-            if hasObs && packet.count > 12 {
+            if (hasObs || hasUdp) && packet.count > 12 {
                 let isHEVC = (packet[4] == 0x03)
                 let annexB = packet.subdata(in: 12..<packet.count)
-                let now = CFAbsoluteTimeGetCurrent()
-                for client in self.obsTsClients.values {
-                    if client.needsKeyframe {
-                        if !isKeyframe {
+                if hasUdp {
+                    self.sendUdpMpegTSLocked(annexB: annexB, isKeyframe: isKeyframe, isHEVC: isHEVC)
+                }
+                if hasObs {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    for client in self.obsTsClients.values {
+                        if client.needsKeyframe {
+                            if !isKeyframe {
+                                continue
+                            }
+                            client.needsKeyframe = false
+                            client.startTime = now
+                        }
+                        if !isKeyframe && client.inFlight >= 6 {
+                            client.needsKeyframe = true
+                            self.onRequestKeyframe?()
                             continue
                         }
-                        client.needsKeyframe = false
-                        client.startTime = now
-                    }
-                    if !isKeyframe && client.inFlight >= 6 {
-                        client.needsKeyframe = true
-                        self.onRequestKeyframe?()
-                        continue
-                    }
-                    if client.inFlight >= 10 {
-                        client.needsKeyframe = true
-                        self.onRequestKeyframe?()
-                        continue
-                    }
-                    let pts90k = UInt64(max(0.0, (now - client.startTime) * 90000.0))
-                    let tsData = client.muxer.muxFrame(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe, isHEVC: isHEVC)
-                    client.inFlight += 1
-                    client.connection.send(content: tsData, completion: .contentProcessed { [weak self] error in
-                        client.inFlight = max(0, client.inFlight - 1)
-                        if error != nil {
-                            self?.obsTsClients.removeValue(forKey: client.id)
-                            client.connection.cancel()
-                            self?.updateCounts()
+                        if client.inFlight >= 10 {
+                            client.needsKeyframe = true
+                            self.onRequestKeyframe?()
+                            continue
                         }
-                    })
+                        let pts90k = UInt64(max(0.0, (now - client.startTime) * 90000.0))
+                        let tsData = client.muxer.muxFrame(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe, isHEVC: isHEVC)
+                        client.inFlight += 1
+                        client.connection.send(content: tsData, completion: .contentProcessed { [weak self] error in
+                            client.inFlight = max(0, client.inFlight - 1)
+                            if error != nil {
+                                self?.obsTsClients.removeValue(forKey: client.id)
+                                client.connection.cancel()
+                                self?.updateCounts()
+                            }
+                        })
+                    }
                 }
             }
         }

@@ -44,8 +44,8 @@ final class StudioController: ObservableObject {
 
         camera.onPixelBuffer = { [weak self] pb, pts in
             guard let self = self else { return }
-            // Only encode when a PC client is actually connected — massive battery savings when idle!
-            if self.server.videoClientCount > 0 {
+            // Encode when TCP Studio/OBS client OR Direct UDP 4K60 HEVC push is active!
+            if self.server.videoClientCount > 0 || self.server.udpStreamingActive {
                 self.encoder.encode(pixelBuffer: pb, presentationTimeStamp: pts)
             }
             if self.webRTC.hasActivePeers {
@@ -359,13 +359,14 @@ struct ContentView: View {
 
     private var topHUD: some View {
         let totalClients = studio.server.videoClientCount + studio.webRTC.activePeerCount
+        let udpOn = studio.server.udpEnabled
         return HStack(spacing: 10) {
             // Connection status badge
             HStack(spacing: 7) {
                 Circle()
-                    .fill(totalClients > 0 ? Color.green : Color.orange)
+                    .fill((totalClients > 0 || udpOn) ? Color.green : Color.orange)
                     .frame(width: 9, height: 9)
-                Text(studio.webRTC.activePeerCount > 0 ? "WEBRTC CANLI" : (studio.server.videoClientCount > 0 ? "CANLI AKTARIM" : "BAĞLANTI BEKLENİYOR"))
+                Text(udpOn ? "UDP 4K60 HEVC" : (studio.webRTC.activePeerCount > 0 ? "WEBRTC CANLI" : (studio.server.videoClientCount > 0 ? "CANLI AKTARIM" : "BAĞLANTI BEKLENİYOR")))
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
             }
             .padding(.horizontal, 12)
@@ -383,11 +384,11 @@ struct ContentView: View {
 
             Spacer()
 
-            // OBS WebRTC direct URL pill
+            // OBS Direct UDP / WebRTC pill
             Button(action: { studio.server.refreshIP() }) {
                 HStack(spacing: 6) {
                     Image(systemName: "wifi")
-                    Text("OBS: http://\(studio.server.localIPAddress):47473")
+                    Text(udpOn ? "OBS UDP → \(studio.server.udpTargetHost):47474" : "OBS: http://\(studio.server.localIPAddress):47473")
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                 }
                 .padding(.horizontal, 12)
@@ -523,6 +524,27 @@ struct OnDeviceSettingsSheet: View {
     var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("Direkt OBS UDP MPEG-TS (4K 60 FPS HEVC • Sıfır PC Programı)")) {
+                    Toggle("Doğrudan UDP Yayını (Port 47474)", isOn: Binding(
+                        get: { studio.server.udpEnabled },
+                        set: { studio.server.configureUDP(enabled: $0, host: studio.server.udpTargetHost) }
+                    ))
+                    HStack {
+                        Text("PC IP Adresi")
+                        Spacer()
+                        TextField("192.168.1.2", text: Binding(
+                            get: { studio.server.udpTargetHost },
+                            set: { studio.server.configureUDP(enabled: studio.server.udpEnabled, host: $0) }
+                        ))
+                        .multilineTextAlignment(.trailing)
+                        .keyboardType(.numbersAndPunctuation)
+                        .font(.system(.body, design: .monospaced))
+                    }
+                    Text("OBS Medya Kaynağı Girdi: udp://@:47474?fifo_size=5000000&overrun_nonfatal=1  |  Biçim: mpegts  |  Arabellek: 0 MB")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Kamera & Yayın Kalitesi")) {
                     Picker("Kamera Lensi", selection: binding(\.lensId)) {
                         ForEach(studio.camera.capabilities.lenses) { lens in
@@ -540,10 +562,10 @@ struct OnDeviceSettingsSheet: View {
                     }
                     VStack(alignment: .leading) {
                         Text("Bitrate: \(Int(studio.camera.settings.bitrateMbps)) Mbps (\(Int(studio.camera.settings.bitrateMbps * 1000)) kbps)")
-                        Slider(value: binding(\.bitrateMbps), in: 4...100, step: 2)
+                        Slider(value: binding(\.bitrateMbps), in: 4...150, step: 2)
                     }
-                    Picker("TCP Kodek", selection: binding(\.codec)) {
-                        Text("HEVC (H.265)").tag("hevc")
+                    Picker("Kodek", selection: binding(\.codec)) {
+                        Text("HEVC (H.265 — 4K60 Önerilen)").tag("hevc")
                         Text("H.264").tag("h264")
                     }
                 }
