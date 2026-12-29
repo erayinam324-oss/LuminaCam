@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+ios/LuminaCam.xcodeproj/
+ios/build/
+ios/Payload/
+*.ipa
+pc-studio/presets.json
+.venv/
+venv/

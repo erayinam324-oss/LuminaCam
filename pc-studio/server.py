@@ -1,0 +1,727 @@
+import asyncio
+import io
+import json
+import math
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+import av
+import numpy as np
+from aiohttp import web, WSMsgType
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import pyvirtualcam
+    HAS_VIRTUALCAM = True
+except ImportError:
+    HAS_VIRTUALCAM = False
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+PRESETS_FILE = BASE_DIR / "presets.json"
+
+VIDEO_PORT = 47470
+CONTROL_PORT = 47471
+MAGIC = b"LCAM"
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "lensId": "",
+    "resolution": "1080p",
+    "fps": 60,
+    "bitrateMbps": 28.0,
+    "zoom": 1.0,
+    "mirror": False,
+    "flipVertical": False,
+    "rotation": 0,
+    "stabilization": "off",
+    "centerStage": False,
+    "exposureMode": "auto",
+    "iso": 200.0,
+    "shutterSpeedDenom": 60.0,
+    "exposureBias": 0.0,
+    "focusMode": "auto",
+    "focusPosition": 0.5,
+    "whiteBalanceMode": "auto",
+    "wbTemperature": 5200.0,
+    "wbTint": 0.0,
+    "portraitBlur": 0.0,
+    "brightness": 0.0,
+    "contrast": 1.0,
+    "saturation": 1.0,
+    "sharpness": 0.0,
+    "warmth": 0.0,
+    "vignette": 0.0,
+    "colorPreset": "natural",
+    "torchLevel": 0.0,
+    "stealthMode": False,
+    "showGrid": False,
+}
+
+
+class USBMuxForwarder:
+    """Manages USB cable port-forwarding to iPad via pymobiledevice3 usbmux."""
+
+    def __init__(self) -> None:
+        self._procs: List[subprocess.Popen] = []
+        self.active = False
+        self.last_error: Optional[str] = None
+
+    def start(self) -> bool:
+        self.stop()
+        self.last_error = None
+        try:
+            for port in (VIDEO_PORT, CONTROL_PORT):
+                p = subprocess.Popen(
+                    [sys.executable, "-m", "pymobiledevice3", "usbmux", "forward", str(port), str(port)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self._procs.append(p)
+            time.sleep(0.55)
+            for p in self._procs:
+                if p.poll() is not None:
+                    err = (p.stderr.read() if p.stderr else b"").decode("utf-8", errors="ignore").strip()
+                    self.last_error = err or "USB cihazı bulunamadı (Apple Devices / iTunes sürücüsünü ve kabloyu kontrol edin)."
+                    self.stop()
+                    return False
+            self.active = True
+            return True
+        except Exception as exc:
+            self.last_error = f"USB köprüsü başlatılamadı: {exc}"
+            self.stop()
+            return False
+
+    def stop(self) -> None:
+        for p in self._procs:
+            try:
+                p.terminate()
+                p.wait(timeout=1.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        self._procs.clear()
+        self.active = False
+
+
+class LuminaStudioCore:
+    def __init__(self) -> None:
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.ws_clients: Set[web.WebSocketResponse] = set()
+
+        self.connected = False
+        self.connection_mode = "wifi"  # "usb" or "wifi"
+        self.target_host = "127.0.0.1"
+        self.status_message = "Hazır — iPad bağlantısı bekleniyor"
+        self.test_pattern_enabled = False
+
+        self.virtualcam_enabled = False
+        self.virtualcam_device: Optional[str] = None
+        self._vcam: Any = None
+        self._vcam_size = (0, 0)
+        self._vcam_lock = threading.Lock()
+
+        self.latest_rgb: Optional[np.ndarray] = None
+        self.latest_jpeg: bytes = self._make_standby_jpeg()
+        self.frame_event = threading.Event()
+        self.frame_seq = 0
+
+        self.pc_fps = 0.0
+        self.pc_bitrate_mbps = 0.0
+        self.decoded_width = 0
+        self.decoded_height = 0
+
+        self.settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self.telemetry: Dict[str, Any] = {}
+
+        self._stop_event = threading.Event()
+        self._video_thread: Optional[threading.Thread] = None
+        self._control_thread: Optional[threading.Thread] = None
+        self._test_thread: Optional[threading.Thread] = None
+        self._ctrl_sock: Optional[socket.socket] = None
+        self._ctrl_lock = threading.Lock()
+
+        self.usb_bridge = USBMuxForwarder()
+
+    def _make_standby_jpeg(self) -> bytes:
+        img = Image.new("RGB", (1280, 720), (13, 15, 20))
+        draw = ImageDraw.Draw(img)
+        # Subtle grid lines
+        for x in range(0, 1280, 80):
+            draw.line([(x, 0), (x, 720)], fill=(22, 26, 35), width=1)
+        for y in range(0, 720, 80):
+            draw.line([(0, y), (1280, y)], fill=(22, 26, 35), width=1)
+        draw.rounded_rectangle([420, 290, 860, 430], radius=16, fill=(20, 24, 34), outline=(56, 189, 248), width=2)
+        draw.text((545, 330), "LUMINACAM STUDIO", fill=(241, 245, 249))
+        draw.text((495, 368), "iPad baglantisi bekleniyor (USB veya Wi-Fi)", fill=(148, 163, 184))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88)
+        return buf.getvalue()
+
+    def get_status_payload(self) -> Dict[str, Any]:
+        return {
+            "type": "studio_status",
+            "connected": self.connected,
+            "connectionMode": self.connection_mode,
+            "targetHost": self.target_host,
+            "statusMessage": self.status_message,
+            "testPattern": self.test_pattern_enabled,
+            "virtualCamAvailable": HAS_VIRTUALCAM,
+            "virtualCamEnabled": self.virtualcam_enabled,
+            "virtualCamDevice": self.virtualcam_device,
+            "pcFps": round(self.pc_fps, 1),
+            "pcBitrateMbps": round(self.pc_bitrate_mbps, 2),
+            "decodedWidth": self.decoded_width,
+            "decodedHeight": self.decoded_height,
+            "usbBridgeActive": self.usb_bridge.active,
+            "usbBridgeError": self.usb_bridge.last_error,
+            "settings": self.settings,
+            "telemetry": self.telemetry,
+        }
+
+    def notify_ui(self) -> None:
+        if not self.loop or not self.ws_clients:
+            return
+        payload = json.dumps(self.get_status_payload())
+        asyncio.run_coroutine_threadsafe(self._broadcast_ws(payload), self.loop)
+
+    async def _broadcast_ws(self, text: str) -> None:
+        dead = []
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_str(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.discard(ws)
+
+    def connect(self, mode: str, host: str) -> Dict[str, Any]:
+        self.disconnect()
+        self.set_test_pattern(False)
+        self.connection_mode = mode
+        if mode == "usb":
+            self.status_message = "USB-C köprüsü başlatılıyor..."
+            self.notify_ui()
+            ok = self.usb_bridge.start()
+            if not ok:
+                self.status_message = self.usb_bridge.last_error or "USB bağlantısı kurulamadı."
+                self.notify_ui()
+                return {"ok": False, "error": self.status_message}
+            self.target_host = "127.0.0.1"
+        else:
+            clean_host = (host or "").strip()
+            if not clean_host:
+                return {"ok": False, "error": "Lütfen iPad'in Wi-Fi IP adresini girin."}
+            self.target_host = clean_host
+
+        self._stop_event.clear()
+        self.status_message = f"{self.target_host} adresine bağlanılıyor..."
+        self._video_thread = threading.Thread(target=self._video_loop, daemon=True)
+        self._control_thread = threading.Thread(target=self._control_loop, daemon=True)
+        self._video_thread.start()
+        self._control_thread.start()
+        self.notify_ui()
+        return {"ok": True}
+
+    def disconnect(self) -> None:
+        self._stop_event.set()
+        with self._ctrl_lock:
+            if self._ctrl_sock:
+                try:
+                    self._ctrl_sock.close()
+                except Exception:
+                    pass
+                self._ctrl_sock = None
+        if self._video_thread and self._video_thread.is_alive():
+            self._video_thread.join(timeout=1.5)
+        if self._control_thread and self._control_thread.is_alive():
+            self._control_thread.join(timeout=1.5)
+        self.usb_bridge.stop()
+        self.connected = False
+        self.pc_fps = 0.0
+        self.pc_bitrate_mbps = 0.0
+        self.status_message = "Bağlantı kesildi"
+        if not self.test_pattern_enabled:
+            self.latest_jpeg = self._make_standby_jpeg()
+            self.frame_seq += 1
+            self.frame_event.set()
+        self.notify_ui()
+
+    def set_test_pattern(self, enabled: bool) -> None:
+        if enabled == self.test_pattern_enabled:
+            return
+        if enabled:
+            self.disconnect()
+            self._stop_event.clear()
+            self.test_pattern_enabled = True
+            self.status_message = "Studio Test Sinyali (1080p 60 FPS)"
+            self._test_thread = threading.Thread(target=self._test_pattern_loop, daemon=True)
+            self._test_thread.start()
+        else:
+            self.test_pattern_enabled = False
+            self._stop_event.set()
+            if self._test_thread and self._test_thread.is_alive():
+                self._test_thread.join(timeout=1.2)
+            self.pc_fps = 0.0
+            self.latest_jpeg = self._make_standby_jpeg()
+            self.frame_seq += 1
+            self.frame_event.set()
+            self.status_message = "Hazır — iPad bağlantısı bekleniyor"
+        self.notify_ui()
+
+    def toggle_virtualcam(self, enabled: bool) -> Dict[str, Any]:
+        if not HAS_VIRTUALCAM:
+            return {"ok": False, "error": "pyvirtualcam yüklü değil."}
+        with self._vcam_lock:
+            if not enabled:
+                if self._vcam is not None:
+                    try:
+                        self._vcam.close()
+                    except Exception:
+                        pass
+                    self._vcam = None
+                self._vcam_size = (0, 0)
+                self.virtualcam_enabled = False
+                self.virtualcam_device = None
+                self.notify_ui()
+                return {"ok": True}
+            else:
+                self.virtualcam_enabled = True
+                w = self.decoded_width if self.decoded_width >= 320 else 1920
+                h = self.decoded_height if self.decoded_height >= 240 else 1080
+                fps = int(self.settings.get("fps", 60)) or 60
+                err = self._ensure_vcam_locked(w, h, fps)
+                if err:
+                    self.virtualcam_enabled = False
+                    self.notify_ui()
+                    return {"ok": False, "error": err}
+                self.notify_ui()
+                return {"ok": True, "device": self.virtualcam_device}
+
+    def _ensure_vcam_locked(self, w: int, h: int, fps: int) -> Optional[str]:
+        if not self.virtualcam_enabled or not HAS_VIRTUALCAM:
+            return None
+        if self._vcam is not None and self._vcam_size == (w, h):
+            return None
+        if self._vcam is not None:
+            try:
+                self._vcam.close()
+            except Exception:
+                pass
+            self._vcam = None
+        try:
+            self._vcam = pyvirtualcam.Camera(width=w, height=h, fps=max(15, min(60, fps)), fmt=pyvirtualcam.PixelFormat.RGB)
+            self._vcam_size = (w, h)
+            self.virtualcam_device = self._vcam.device
+            return None
+        except Exception as exc:
+            self._vcam = None
+            self._vcam_size = (0, 0)
+            self.virtualcam_device = None
+            return f"OBS Virtual Camera açılamadı ({exc}). OBS Studio yüklü olduğundan emin olun."
+
+    def _push_frame(self, rgb: np.ndarray, jpeg_quality: int = 86) -> None:
+        h, w = rgb.shape[:2]
+        self.decoded_width = w
+        self.decoded_height = h
+        self.latest_rgb = rgb
+
+        # Send to Windows Virtual Camera (OBS Virtual Camera)
+        if self.virtualcam_enabled:
+            with self._vcam_lock:
+                err = self._ensure_vcam_locked(w, h, int(self.settings.get("fps", 60)))
+                if err is None and self._vcam is not None:
+                    try:
+                        self._vcam.send(rgb)
+                    except Exception:
+                        pass
+
+        # Encode preview / OBS Browser Source MJPEG frame
+        img = Image.fromarray(rgb)
+        if w > 1920:
+            img = img.resize((1920, int(h * 1920 / w)), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=jpeg_quality)
+        self.latest_jpeg = buf.getvalue()
+        self.frame_seq += 1
+        self.frame_event.set()
+
+    def _recv_exact(self, sock: socket.socket, n: int) -> Optional[bytes]:
+        chunks = bytearray()
+        while len(chunks) < n:
+            if self._stop_event.is_set():
+                return None
+            try:
+                chunk = sock.recv(n - len(chunks))
+            except socket.timeout:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            chunks.extend(chunk)
+        return bytes(chunks)
+
+    def _video_loop(self) -> None:
+        while not self._stop_event.is_set():
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                sock.settimeout(3.0)
+                sock.connect((self.target_host, VIDEO_PORT))
+                sock.settimeout(1.0)
+
+                self.connected = True
+                self.status_message = f"Canlı akış aktif ({self.connection_mode.upper()} • {self.target_host})"
+                self.notify_ui()
+
+                codec = av.CodecContext.create("h264", "r")
+                codec.thread_type = "AUTO"
+
+                frames = 0
+                bytes_acc = 0
+                t0 = time.monotonic()
+
+                while not self._stop_event.is_set():
+                    hdr = self._recv_exact(sock, 12)
+                    if hdr is None:
+                        break
+                    if hdr[:4] != MAGIC:
+                        continue
+                    ftype = hdr[4]
+                    payload_len = struct.unpack(">I", hdr[8:12])[0]
+                    if payload_len == 0 or payload_len > 25_000_000:
+                        continue
+                    payload = self._recv_exact(sock, payload_len)
+                    if payload is None:
+                        break
+                    if ftype != 0x01:
+                        continue
+
+                    bytes_acc += payload_len
+                    try:
+                        packet = av.Packet(payload)
+                        decoded_frames = codec.decode(packet)
+                        for frame in decoded_frames:
+                            rgb = frame.to_ndarray(format="rgb24")
+                            self._push_frame(rgb)
+                            frames += 1
+                    except Exception:
+                        continue
+
+                    now = time.monotonic()
+                    dt = now - t0
+                    if dt >= 1.0:
+                        self.pc_fps = frames / dt
+                        self.pc_bitrate_mbps = (bytes_acc * 8.0) / (dt * 1_000_000.0)
+                        frames = 0
+                        bytes_acc = 0
+                        t0 = now
+                        self.notify_ui()
+            except Exception as exc:
+                self.connected = False
+                self.status_message = f"Yeniden bağlanılıyor ({self.target_host})... {exc}"
+                self.notify_ui()
+                time.sleep(1.5)
+            finally:
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                self.connected = False
+
+    def _control_loop(self) -> None:
+        while not self._stop_event.is_set():
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(3.0)
+                sock.connect((self.target_host, CONTROL_PORT))
+                sock.settimeout(1.0)
+                with self._ctrl_lock:
+                    self._ctrl_sock = sock
+
+                self.send_control({"action": "get_state"})
+                buf = b""
+                while not self._stop_event.is_set():
+                    try:
+                        data = sock.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    buf += data
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if not line.strip():
+                            continue
+                        try:
+                            msg = json.loads(line.decode("utf-8"))
+                            if msg.get("type") == "telemetry":
+                                self.telemetry = msg
+                                if isinstance(msg.get("settings"), dict):
+                                    self.settings.update(msg["settings"])
+                                self.notify_ui()
+                        except Exception:
+                            pass
+            except Exception:
+                time.sleep(1.5)
+            finally:
+                with self._ctrl_lock:
+                    if self._ctrl_sock is sock:
+                        self._ctrl_sock = None
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+    def send_control(self, command: Dict[str, Any]) -> bool:
+        data = (json.dumps(command) + "\n").encode("utf-8")
+        with self._ctrl_lock:
+            if not self._ctrl_sock:
+                return False
+            try:
+                self._ctrl_sock.sendall(data)
+                return True
+            except Exception:
+                return False
+
+    def update_settings(self, patch: Dict[str, Any]) -> None:
+        self.settings.update(patch)
+        self.send_control({"action": "set_settings", "settings": self.settings})
+        self.notify_ui()
+
+    def _test_pattern_loop(self) -> None:
+        w, h = 1280, 720
+        bars = [
+            (235, 235, 235), (235, 235, 16), (16, 235, 235), (16, 235, 16),
+            (235, 16, 235), (235, 16, 16), (16, 16, 235), (18, 22, 30)
+        ]
+        base = np.zeros((h, w, 3), dtype=np.uint8)
+        bw = w // len(bars)
+        for i, col in enumerate(bars):
+            base[:int(h * 0.72), i * bw:(i + 1) * bw] = col
+        base[int(h * 0.72):, :] = (16, 19, 26)
+
+        frame_idx = 0
+        t0 = time.monotonic()
+        frames = 0
+        while not self._stop_event.is_set() and self.test_pattern_enabled:
+            loop_start = time.monotonic()
+            arr = base.copy()
+            # Moving studio sync bar
+            x_pos = int((math.sin(frame_idx * 0.08) * 0.42 + 0.5) * (w - 80))
+            arr[int(h * 0.76):int(h * 0.90), x_pos:x_pos + 80] = (56, 189, 248)
+            self._push_frame(arr, jpeg_quality=82)
+            frame_idx += 1
+            frames += 1
+
+            now = time.monotonic()
+            if now - t0 >= 1.0:
+                self.pc_fps = frames / (now - t0)
+                self.pc_bitrate_mbps = 28.0
+                frames = 0
+                t0 = now
+                self.notify_ui()
+
+            elapsed = time.monotonic() - loop_start
+            sleep_t = max(0.001, (1.0 / 30.0) - elapsed)
+            time.sleep(sleep_t)
+
+
+core = LuminaStudioCore()
+
+
+def load_presets() -> Dict[str, Any]:
+    if PRESETS_FILE.exists():
+        try:
+            return json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_presets(data: Dict[str, Any]) -> None:
+    PRESETS_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+async def handle_index(_: web.Request) -> web.Response:
+    return web.FileResponse(WEB_DIR / "index.html")
+
+
+async def handle_obs(_: web.Request) -> web.Response:
+    html = """<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8"><title>LuminaCam OBS Clean Feed</title>
+<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center}
+img{width:100%;height:100%;object-fit:contain}</style></head>
+<body><img src="/stream.mjpg" alt="LuminaCam Feed"/></body></html>"""
+    return web.Response(text=html, content_type="text/html")
+
+
+async def handle_mjpeg(request: web.Request) -> web.StreamResponse:
+    resp = web.StreamResponse(
+        status=200,
+        reason="OK",
+        headers={
+            "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
+    await resp.prepare(request)
+    last_seq = -1
+    try:
+        while True:
+            if core.frame_seq == last_seq:
+                await asyncio.sleep(0.014)
+                continue
+            last_seq = core.frame_seq
+            jpg = core.latest_jpeg
+            await resp.write(
+                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                + str(len(jpg)).encode()
+                + b"\r\n\r\n"
+                + jpg
+                + b"\r\n"
+            )
+    except (ConnectionResetError, asyncio.CancelledError, BrokenPipeError):
+        pass
+    return resp
+
+
+async def handle_ws(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    core.ws_clients.add(ws)
+    await ws.send_str(json.dumps(core.get_status_payload()))
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                    action = data.get("action")
+                    if action == "update_settings" and isinstance(data.get("settings"), dict):
+                        core.update_settings(data["settings"])
+                    elif action == "request_keyframe":
+                        core.send_control({"action": "request_keyframe"})
+                    elif action == "reset":
+                        core.settings = dict(DEFAULT_SETTINGS)
+                        core.send_control({"action": "reset"})
+                        core.notify_ui()
+                except Exception:
+                    pass
+    finally:
+        core.ws_clients.discard(ws)
+    return ws
+
+
+async def api_status(_: web.Request) -> web.Response:
+    return web.json_response(core.get_status_payload())
+
+
+async def api_connect(request: web.Request) -> web.Response:
+    body = await request.json()
+    res = core.connect(body.get("mode", "usb"), body.get("host", ""))
+    return web.json_response(res)
+
+
+async def api_disconnect(_: web.Request) -> web.Response:
+    core.disconnect()
+    return web.json_response({"ok": True})
+
+
+async def api_virtualcam(request: web.Request) -> web.Response:
+    body = await request.json()
+    res = core.toggle_virtualcam(bool(body.get("enabled", False)))
+    return web.json_response(res)
+
+
+async def api_test_pattern(request: web.Request) -> web.Response:
+    body = await request.json()
+    core.set_test_pattern(bool(body.get("enabled", False)))
+    return web.json_response({"ok": True})
+
+
+async def api_presets_get(_: web.Request) -> web.Response:
+    return web.json_response({"presets": load_presets()})
+
+
+async def api_presets_save(request: web.Request) -> web.Response:
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    if not name:
+        return web.json_response({"ok": False, "error": "Profil adı boş olamaz."})
+    presets = load_presets()
+    presets[name] = dict(core.settings)
+    save_presets(presets)
+    return web.json_response({"ok": True, "presets": presets})
+
+
+async def api_presets_delete(request: web.Request) -> web.Response:
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    presets = load_presets()
+    presets.pop(name, None)
+    save_presets(presets)
+    return web.json_response({"ok": True, "presets": presets})
+
+
+async def on_startup(app: web.Application) -> None:
+    core.loop = asyncio.get_running_loop()
+
+
+async def on_cleanup(app: web.Application) -> None:
+    core.disconnect()
+    core.set_test_pattern(False)
+    core.toggle_virtualcam(False)
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/obs", handle_obs)
+    app.router.add_get("/stream.mjpg", handle_mjpeg)
+    app.router.add_get("/ws", handle_ws)
+    app.router.add_get("/api/status", api_status)
+    app.router.add_post("/api/connect", api_connect)
+    app.router.add_post("/api/disconnect", api_disconnect)
+    app.router.add_post("/api/virtualcam", api_virtualcam)
+    app.router.add_post("/api/test-pattern", api_test_pattern)
+    app.router.add_get("/api/presets", api_presets_get)
+    app.router.add_post("/api/presets", api_presets_save)
+    app.router.add_post("/api/presets/delete", api_presets_delete)
+    return app
+
+
+def main() -> None:
+    port = int(os.environ.get("LUMINACAM_PORT", "47475"))
+    url = f"http://127.0.0.1:{port}"
+    print("=" * 56)
+    print(f"  LuminaCam Studio başlatıldı -> {url}")
+    print(f"  OBS Clean Feed URL          -> {url}/obs")
+    print(f"  Sanal Kamera (pyvirtualcam) -> {'AKTİF' if HAS_VIRTUALCAM else 'YÜKLÜ DEĞİL'}")
+    print("=" * 56)
+    if "--no-browser" not in sys.argv:
+        threading.Timer(0.9, lambda: webbrowser.open(url)).start()
+    web.run_app(create_app(), host="127.0.0.1", port=port, print=None)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LuminaCam Studio — Pro iPad FaceCam</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #12161f;
+    --panel-2: #181e2a;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #eef2f8;
+    --muted: #8b95a7;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, sans-serif;
+    font-size: 13px; overflow: hidden;
+  }
+  .app { display: grid; grid-template-rows: 58px 1fr; height: 100vh; }
+
+  /* Top Bar */
+  .topbar {
+    display: flex; align-items: center; gap: 12px; padding: 0 18px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: 0.3px; }
+  .brand-dot {
+    width: 11px; height: 11px; border-radius: 50%; background: var(--amber);
+    box-shadow: 0 0 12px var(--amber); transition: all 0.25s;
+  }
+  .brand-dot.live { background: var(--green); box-shadow: 0 0 14px var(--green); }
+  .conn-bar {
+    display: flex; align-items: center; gap: 6px; margin-left: 12px;
+    background: var(--panel-2); padding: 4px; border-radius: 10px; border: 1px solid var(--border);
+  }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--muted); padding: 6px 11px;
+    border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 12px;
+  }
+  .seg-btn.active { background: rgba(56,189,248,0.16); color: var(--accent); }
+  .ip-input {
+    background: #0d1017; border: 1px solid var(--border); color: var(--text);
+    padding: 6px 10px; border-radius: 7px; width: 148px; font-family: Consolas, monospace; font-size: 12px;
+  }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    padding: 7px 13px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12px;
+    transition: background 0.15s, border-color 0.15s, transform 0.1s;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { background: #202838; border-color: rgba(255,255,255,0.18); }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: transparent; }
+  .btn-primary:hover { filter: brightness(1.1); }
+  .btn-danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+  .btn-success { background: rgba(34,197,94,0.18); border-color: rgba(34,197,94,0.45); color: #86efac; }
+  .spacer { flex: 1; }
+
+  /* Workspace */
+  .workspace { display: grid; grid-template-columns: 1fr 370px; height: calc(100vh - 58px); overflow: hidden; }
+
+  /* Left Viewfinder Stage */
+  .stage {
+    position: relative; display: flex; flex-direction: column; padding: 16px; gap: 12px;
+    background: radial-gradient(circle at 50% 30%, #151b28 0%, #090b10 75%);
+    overflow: hidden;
+  }
+  .viewport-wrap {
+    position: relative; flex: 1; background: #000; border-radius: 14px;
+    border: 1px solid var(--border); overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.55);
+  }
+  #preview { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .grid-overlay {
+    position: absolute; inset: 0; pointer-events: none; display: none;
+    background-image:
+      linear-gradient(to right, transparent 33.2%, rgba(255,255,255,0.22) 33.3%, transparent 33.5%, transparent 66.5%, rgba(255,255,255,0.22) 66.6%, transparent 66.8%),
+      linear-gradient(to bottom, transparent 33.2%, rgba(255,255,255,0.22) 33.3%, transparent 33.5%, transparent 66.5%, rgba(255,255,255,0.22) 66.6%, transparent 66.8%);
+  }
+  .grid-overlay.show { display: block; }
+
+  .hud-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
+  }
+  .metric {
+    display: flex; align-items: center; gap: 6px; padding: 4px 10px;
+    background: var(--panel-2); border-radius: 8px; font-family: Consolas, monospace; font-size: 12px;
+  }
+  .metric span.label { color: var(--muted); font-family: inherit; }
+  .status-text { color: var(--muted); font-size: 12px; margin-left: auto; }
+
+  /* Right Inspector Panel */
+  .sidebar {
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .tabs {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+  }
+  .tab {
+    border: 0; background: transparent; color: var(--muted); padding: 8px 4px;
+    border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 12px;
+  }
+  .tab.active { background: var(--panel-2); color: var(--accent); border: 1px solid rgba(56,189,248,0.28); }
+  .tab-content { flex: 1; overflow-y: auto; padding: 14px; display: none; }
+  .tab-content.active { display: block; }
+
+  .section {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px; margin-bottom: 12px;
+  }
+  .section-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.9px;
+    color: var(--muted); font-weight: 700; margin: 0 0 10px 0;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .row:last-child { margin-bottom: 0; }
+  .slider-group { margin-bottom: 11px; }
+  .slider-group:last-child { margin-bottom: 0; }
+  .slider-head { display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 12px; }
+  .slider-val { font-family: Consolas, monospace; color: var(--accent); font-weight: 600; }
+  input[type=range] {
+    width: 100%; accent-color: var(--accent); cursor: pointer; height: 5px;
+    background: #0d1017; border-radius: 5px;
+  }
+  select {
+    background: #0d1017; color: var(--text); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 8px; font-size: 12px; min-width: 155px;
+  }
+  .pill-group { display: flex; gap: 5px; flex-wrap: wrap; }
+  .pill {
+    border: 1px solid var(--border); background: #0e121a; color: var(--muted);
+    padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  .pill.active { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #e0f2fe; }
+
+  .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  .preset-card {
+    border: 1px solid var(--border); background: #0f131c; color: var(--text);
+    padding: 9px 10px; border-radius: 9px; cursor: pointer; text-align: left; font-weight: 600; font-size: 12px;
+  }
+  .preset-card.active { border-color: var(--accent); background: rgba(56,189,248,0.14); color: #e0f2fe; }
+  .preset-card small { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px; }
+
+  .switch { position: relative; width: 40px; height: 22px; display: inline-block; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider-toggle {
+    position: absolute; cursor: pointer; inset: 0; background: #263043; border-radius: 22px; transition: .2s;
+  }
+  .slider-toggle:before {
+    position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px;
+    background: #fff; border-radius: 50%; transition: .2s;
+  }
+  .switch input:checked + .slider-toggle { background: var(--accent); }
+  .switch input:checked + .slider-toggle:before { transform: translateX(18px); }
+
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: #1e293b; border: 1px solid var(--accent); color: #f8fafc;
+    padding: 9px 18px; border-radius: 10px; font-weight: 600; opacity: 0; pointer-events: none;
+    transition: opacity 0.25s; z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div id="liveDot" class="brand-dot"></div>
+      <span>LuminaCam Studio</span>
+    </div>
+
+    <div class="conn-bar">
+      <button id="modeUsb" class="seg-btn active" onclick="setConnMode('usb')">USB-C Kablo</button>
+      <button id="modeWifi" class="seg-btn" onclick="setConnMode('wifi')">Wi-Fi</button>
+      <input id="hostInput" class="ip-input" placeholder="192.168.1.x" style="display:none;" />
+      <button id="connectBtn" class="btn btn-primary" onclick="toggleConnect()">Bağlan</button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <button id="vcamBtn" class="btn" onclick="toggleVirtualCam()">Sanal Kamera: Kapalı</button>
+    <button class="btn" onclick="copyObsUrl()">OBS Linkini Kopyala</button>
+    <button id="testBtn" class="btn" onclick="toggleTestPattern()">Test Sinyali</button>
+  </header>
+
+  <main class="workspace">
+    <section class="stage">
+      <div class="viewport-wrap">
+        <img id="preview" src="/stream.mjpg" alt="Canlı Kamera" />
+        <div id="gridOverlay" class="grid-overlay"></div>
+      </div>
+
+      <div class="hud-bar">
+        <div class="metric"><span class="label">Çözünürlük</span> <span id="mRes">—</span></div>
+        <div class="metric"><span class="label">FPS</span> <span id="mFps">0</span></div>
+        <div class="metric"><span class="label">Bitrate</span> <span id="mBitrate">0 Mbps</span></div>
+        <div class="metric"><span class="label">iPad Pil</span> <span id="mBat">—</span></div>
+        <div class="metric"><span class="label">Isı</span> <span id="mThermal">—</span></div>
+        <button id="stealthQuickBtn" class="btn" onclick="toggleStealth()">🌙 iPad Ekranını Karart</button>
+        <div id="statusText" class="status-text">Hazır</div>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <nav class="tabs">
+        <button class="tab active" onclick="switchTab('camera', this)">Kamera</button>
+        <button class="tab" onclick="switchTab('pro', this)">Pro</button>
+        <button class="tab" onclick="switchTab('color', this)">Renk</button>
+        <button class="tab" onclick="switchTab('system', this)">Sistem</button>
+      </nav>
+
+      <!-- TAB 1: CAMERA -->
+      <div id="tab-camera" class="tab-content active">
+        <div class="section">
+          <h4 class="section-title">Lens & Kalite</h4>
+          <div class="row">
+            <label>Kamera Lensi</label>
+            <select id="lensSelect" onchange="pushSetting({lensId: this.value})">
+              <option value="">Otomatik (iPad)</option>
+            </select>
+          </div>
+          <div class="row">
+            <label>Çözünürlük</label>
+            <div class="pill-group" id="resPills">
+              <button class="pill" data-val="720p" onclick="setRes('720p')">720p</button>
+              <button class="pill active" data-val="1080p" onclick="setRes('1080p')">1080p</button>
+              <button class="pill" data-val="4k" onclick="setRes('4k')">4K UHD</button>
+            </div>
+          </div>
+          <div class="row">
+            <label>Kare Hızı</label>
+            <div class="pill-group" id="fpsPills">
+              <button class="pill" data-val="30" onclick="setFps(30)">30 FPS</button>
+              <button class="pill active" data-val="60" onclick="setFps(60)">60 FPS</button>
+            </div>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Video Bitrate (Kalite)</span><span id="vBitrate" class="slider-val">28 Mbps</span></div>
+            <input id="sBitrate" type="range" min="4" max="60" step="2" value="28"
+              oninput="document.getElementById('vBitrate').textContent=this.value+' Mbps'"
+              onchange="pushSetting({bitrateMbps: parseFloat(this.value)})" />
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Kadraj & Portre</h4>
+          <div class="slider-group">
+            <div class="slider-head"><span>Zoom</span><span id="vZoom" class="slider-val">1.0x</span></div>
+            <input id="sZoom" type="range" min="1.0" max="6.0" step="0.05" value="1.0"
+              oninput="document.getElementById('vZoom').textContent=parseFloat(this.value).toFixed(2)+'x'; pushSettingThrottled({zoom: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Portre Arka Plan Bulanıklığı (Bokeh)</span><span id="vBlur" class="slider-val">0%</span></div>
+            <input id="sBlur" type="range" min="0" max="1" step="0.02" value="0"
+              oninput="document.getElementById('vBlur').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({portraitBlur: parseFloat(this.value)})" />
+          </div>
+          <div class="row">
+            <label>Center Stage (Yüz Takibi)</label>
+            <label class="switch"><input id="cCenterStage" type="checkbox" onchange="pushSetting({centerStage: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+          <div class="row">
+            <label>Stabilizasyon</label>
+            <select id="stabSelect" onchange="pushSetting({stabilization: this.value})">
+              <option value="off">Kapalı (En Düşük Gecikme)</option>
+              <option value="standard">Standart</option>
+              <option value="cinematic">Sinematik</option>
+            </select>
+          </div>
+          <div class="row">
+            <label>Yatay Ayna</label>
+            <label class="switch"><input id="cMirror" type="checkbox" onchange="pushSetting({mirror: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+          <div class="row">
+            <label>Dikey Çevir</label>
+            <label class="switch"><input id="cFlipV" type="checkbox" onchange="pushSetting({flipVertical: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+          <div class="row">
+            <label>Döndürme</label>
+            <div class="pill-group" id="rotPills">
+              <button class="pill active" data-val="0" onclick="setRot(0)">0°</button>
+              <button class="pill" data-val="90" onclick="setRot(90)">90°</button>
+              <button class="pill" data-val="180" onclick="setRot(180)">180°</button>
+              <button class="pill" data-val="270" onclick="setRot(270)">270°</button>
+            </div>
+          </div>
+          <div class="row">
+            <label>3×3 Kadraj Izgarası (Önizleme)</label>
+            <label class="switch"><input id="cGrid" type="checkbox" onchange="document.getElementById('gridOverlay').classList.toggle('show', this.checked); pushSetting({showGrid: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: PRO EXPOSURE / FOCUS / WB -->
+      <div id="tab-pro" class="tab-content">
+        <div class="section">
+          <h4 class="section-title">Pozlama (ISO & Enstantane)</h4>
+          <div class="row">
+            <label>Mod</label>
+            <div class="pill-group" id="expPills">
+              <button class="pill active" data-val="auto" onclick="setExpMode('auto')">Otomatik</button>
+              <button class="pill" data-val="locked" onclick="setExpMode('locked')">Kilitli</button>
+              <button class="pill" data-val="manual" onclick="setExpMode('manual')">Manuel</button>
+            </div>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Pozlama Telafisi (EV)</span><span id="vEv" class="slider-val">0.0 EV</span></div>
+            <input id="sEv" type="range" min="-2.0" max="2.0" step="0.1" value="0"
+              oninput="document.getElementById('vEv').textContent=parseFloat(this.value).toFixed(1)+' EV'; pushSettingThrottled({exposureBias: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Manuel ISO</span><span id="vIso" class="slider-val">200</span></div>
+            <input id="sIso" type="range" min="50" max="1600" step="10" value="200"
+              oninput="document.getElementById('vIso').textContent=this.value; pushSettingThrottled({exposureMode:'manual', iso: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Enstantane (Shutter)</span><span id="vShutter" class="slider-val">1/60s</span></div>
+            <input id="sShutter" type="range" min="24" max="500" step="2" value="60"
+              oninput="document.getElementById('vShutter').textContent='1/'+this.value+'s'; pushSettingThrottled({exposureMode:'manual', shutterSpeedDenom: parseFloat(this.value)})" />
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Odak (Focus)</h4>
+          <div class="row">
+            <label>Odak Modu</label>
+            <div class="pill-group" id="focPills">
+              <button class="pill active" data-val="auto" onclick="setFocusMode('auto')">Otomatik</button>
+              <button class="pill" data-val="locked" onclick="setFocusMode('locked')">Kilitli</button>
+              <button class="pill" data-val="manual" onclick="setFocusMode('manual')">Manuel</button>
+            </div>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Lens Odak Mesafesi</span><span id="vFocus" class="slider-val">0.50</span></div>
+            <input id="sFocus" type="range" min="0" max="1" step="0.01" value="0.5"
+              oninput="document.getElementById('vFocus').textContent=parseFloat(this.value).toFixed(2); pushSettingThrottled({focusMode:'manual', focusPosition: parseFloat(this.value)})" />
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Beyaz Dengesi (White Balance)</h4>
+          <div class="row">
+            <label>Mod</label>
+            <div class="pill-group" id="wbPills">
+              <button class="pill active" data-val="auto" onclick="setWbMode('auto')">Otomatik</button>
+              <button class="pill" data-val="locked" onclick="setWbMode('locked')">Kilitli</button>
+              <button class="pill" data-val="manual" onclick="setWbMode('manual')">Manuel</button>
+            </div>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Renk Sıcaklığı (Kelvin)</span><span id="vTemp" class="slider-val">5200K</span></div>
+            <input id="sTemp" type="range" min="2500" max="8000" step="50" value="5200"
+              oninput="document.getElementById('vTemp').textContent=this.value+'K'; pushSettingThrottled({whiteBalanceMode:'manual', wbTemperature: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Ton (Tint)</span><span id="vTint" class="slider-val">0</span></div>
+            <input id="sTint" type="range" min="-150" max="150" step="2" value="0"
+              oninput="document.getElementById('vTint').textContent=this.value; pushSettingThrottled({whiteBalanceMode:'manual', wbTint: parseFloat(this.value)})" />
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: COLOR & PRESETS -->
+      <div id="tab-color" class="tab-content">
+        <div class="section">
+          <h4 class="section-title">Sinema & Stüdyo Renk Profilleri</h4>
+          <div class="preset-grid" id="colorPresets">
+            <button class="preset-card active" data-val="natural" onclick="setColorPreset('natural')">Doğal<small>Ham kamera rengi</small></button>
+            <button class="preset-card" data-val="studio" onclick="setColorPreset('studio')">Stüdyo Net<small>Canlı yayın dengesi</small></button>
+            <button class="preset-card" data-val="warm" onclick="setColorPreset('warm')">Sıcak Sinematik<small>Altın ton & hafif vinyet</small></button>
+            <button class="preset-card" data-val="moody" onclick="setColorPreset('moody')">Moody Gaming<small>Soğuk kontrast & derinlik</small></button>
+            <button class="preset-card" data-val="highkey" onclick="setColorPreset('highkey')">High Key<small>Aydınlık & ferah</small></button>
+            <button class="preset-card" data-val="noir" onclick="setColorPreset('noir')">Siyah Beyaz<small>Yüksek kontrast Noir</small></button>
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">İnce Renk Ayarları (iPad Metal GPU)</h4>
+          <div class="slider-group">
+            <div class="slider-head"><span>Parlaklık</span><span id="vBright" class="slider-val">0.00</span></div>
+            <input id="sBright" type="range" min="-0.35" max="0.35" step="0.01" value="0"
+              oninput="document.getElementById('vBright').textContent=parseFloat(this.value).toFixed(2); pushSettingThrottled({brightness: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Kontrast</span><span id="vContr" class="slider-val">1.00</span></div>
+            <input id="sContr" type="range" min="0.5" max="1.6" step="0.02" value="1"
+              oninput="document.getElementById('vContr').textContent=parseFloat(this.value).toFixed(2); pushSettingThrottled({contrast: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Doygunluk</span><span id="vSat" class="slider-val">1.00</span></div>
+            <input id="sSat" type="range" min="0.0" max="1.8" step="0.02" value="1"
+              oninput="document.getElementById('vSat').textContent=parseFloat(this.value).toFixed(2); pushSettingThrottled({saturation: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Keskinlik</span><span id="vSharp" class="slider-val">0.00</span></div>
+            <input id="sSharp" type="range" min="0.0" max="2.0" step="0.05" value="0"
+              oninput="document.getElementById('vSharp').textContent=parseFloat(this.value).toFixed(2); pushSettingThrottled({sharpness: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Sıcaklık</span><span id="vWarm" class="slider-val">0.00</span></div>
+            <input id="sWarm" type="range" min="-1.0" max="1.0" step="0.04" value="0"
+              oninput="document.getElementById('vWarm').textContent=parseFloat(this.value).toFixed(2); pushSettingThrottled({warmth: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Vinyet</span><span id="vVig" class="slider-val">0%</span></div>
+            <input id="sVig" type="range" min="0.0" max="1.0" step="0.02" value="0"
+              oninput="document.getElementById('vVig').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({vignette: parseFloat(this.value)})" />
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: SYSTEM & POWER -->
+      <div id="tab-system" class="tab-content">
+        <div class="section">
+          <h4 class="section-title">Pil & Isınma Koruması</h4>
+          <div class="row">
+            <label>iPad Ekranını Karart (Stealth Mode)</label>
+            <label class="switch"><input id="cStealth" type="checkbox" onchange="pushSetting({stealthMode: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+          <p style="color:var(--muted); margin:6px 0 10px 0; line-height:1.45;">
+            Aktif edildiğinde iPad ekran parlaklığı %0'a düşer ve yerel önizleme durdurulur; pil tüketimi ve ısınma ciddi oranda azalır.
+          </p>
+          <div class="row">
+            <button class="btn" onclick="wsSend({action:'request_keyframe'})">Görüntüyü Tazele (IDR)</button>
+            <button class="btn btn-danger" onclick="wsSend({action:'reset'})">Tümünü Sıfırla</button>
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Kayıtlı Kullanıcı Profilleri</h4>
+          <div class="row">
+            <input id="presetName" class="ip-input" style="flex:1;" placeholder="Örn: Yayın Gece 4K" />
+            <button class="btn btn-primary" onclick="saveUserPreset()">Kaydet</button>
+          </div>
+          <div id="userPresetList" style="display:flex; flex-direction:column; gap:6px; margin-top:8px;"></div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">OBS Studio Entegrasyonu</h4>
+          <p style="color:var(--muted); margin:0; line-height:1.5;">
+            <b>Yöntem 1 (Önerilen):</b> Üstteki <b>Sanal Kamera</b> butonunu açın; OBS, Discord ve tüm uygulamalarda <i>OBS Virtual Camera</i> olarak görünür.<br><br>
+            <b>Yöntem 2 (Browser Source):</b> OBS'e Tarayıcı kaynağı ekleyin ve URL olarak <code>http://127.0.0.1:47475/obs</code> yazın.
+          </p>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+let ws = null;
+let state = { connected: false, connectionMode: 'usb', virtualCamEnabled: false, testPattern: false, settings: {} };
+let connMode = 'usb';
+let throttleTimer = null;
+let pendingPatch = {};
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tab-' + id).classList.add('active');
+}
+
+function setConnMode(mode) {
+  connMode = mode;
+  document.getElementById('modeUsb').classList.toggle('active', mode === 'usb');
+  document.getElementById('modeWifi').classList.toggle('active', mode === 'wifi');
+  document.getElementById('hostInput').style.display = mode === 'wifi' ? 'inline-block' : 'none';
+}
+
+async function toggleConnect() {
+  if (state.connected || state.usbBridgeActive) {
+    await fetch('/api/disconnect', { method: 'POST' });
+    return;
+  }
+  const host = document.getElementById('hostInput').value.trim();
+  const r = await fetch('/api/connect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: connMode, host })
+  });
+  const res = await r.json();
+  if (!res.ok) toast(res.error || 'Bağlantı hatası');
+}
+
+async function toggleVirtualCam() {
+  const next = !state.virtualCamEnabled;
+  const r = await fetch('/api/virtualcam', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: next })
+  });
+  const res = await r.json();
+  if (!res.ok) toast(res.error || 'Sanal kamera hatası');
+  else toast(next ? 'Sanal Kamera başlatıldı!' : 'Sanal Kamera durduruldu.');
+}
+
+async function toggleTestPattern() {
+  const next = !state.testPattern;
+  await fetch('/api/test-pattern', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: next })
+  });
+}
+
+function copyObsUrl() {
+  const url = window.location.origin + '/obs';
+  navigator.clipboard.writeText(url);
+  toast('OBS Clean Feed URL kopyalandı: ' + url);
+}
+
+function wsSend(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+function pushSetting(patch) {
+  Object.assign(state.settings, patch);
+  wsSend({ action: 'update_settings', settings: patch });
+}
+
+function pushSettingThrottled(patch) {
+  Object.assign(pendingPatch, patch);
+  if (!throttleTimer) {
+    throttleTimer = setTimeout(() => {
+      pushSetting(pendingPatch);
+      pendingPatch = {};
+      throttleTimer = null;
+    }, 45);
+  }
+}
+
+function setPillActive(containerId, val) {
+  document.querySelectorAll(`#${containerId} .pill, #${containerId} .preset-card`).forEach(el => {
+    el.classList.toggle('active', String(el.dataset.val) === String(val));
+  });
+}
+
+function setRes(val) {
+  setPillActive('resPills', val);
+  const patch = { resolution: val };
+  if (val === '4k' && (state.settings.bitrateMbps || 28) < 40) {
+    patch.bitrateMbps = 45;
+  }
+  pushSetting(patch);
+}
+function setFps(val) { setPillActive('fpsPills', val); pushSetting({ fps: val }); }
+function setRot(val) { setPillActive('rotPills', val); pushSetting({ rotation: val }); }
+function setExpMode(val) { setPillActive('expPills', val); pushSetting({ exposureMode: val }); }
+function setFocusMode(val) { setPillActive('focPills', val); pushSetting({ focusMode: val }); }
+function setWbMode(val) { setPillActive('wbPills', val); pushSetting({ whiteBalanceMode: val }); }
+function setColorPreset(val) { setPillActive('colorPresets', val); pushSetting({ colorPreset: val }); }
+function toggleStealth() {
+  const next = !state.settings.stealthMode;
+  document.getElementById('cStealth').checked = next;
+  pushSetting({ stealthMode: next });
+}
+
+function syncUI(data) {
+  state = data;
+  const isLive = data.connected || data.testPattern;
+  document.getElementById('liveDot').classList.toggle('live', isLive);
+  document.getElementById('statusText').textContent = data.statusMessage || '';
+
+  const cBtn = document.getElementById('connectBtn');
+  if (data.connected || data.usbBridgeActive) {
+    cBtn.textContent = 'Bağlantıyı Kes';
+    cBtn.className = 'btn btn-danger';
+  } else {
+    cBtn.textContent = 'Bağlan';
+    cBtn.className = 'btn btn-primary';
+  }
+
+  const vBtn = document.getElementById('vcamBtn');
+  vBtn.textContent = data.virtualCamEnabled ? 'Sanal Kamera: AÇIK' : 'Sanal Kamera: Kapalı';
+  vBtn.className = data.virtualCamEnabled ? 'btn btn-success' : 'btn';
+
+  const tBtn = document.getElementById('testBtn');
+  tBtn.className = data.testPattern ? 'btn btn-success' : 'btn';
+
+  document.getElementById('mRes').textContent = data.decodedWidth ? `${data.decodedWidth}×${data.decodedHeight}` : '—';
+  document.getElementById('mFps').textContent = data.pcFps ? `${data.pcFps}` : '0';
+  document.getElementById('mBitrate').textContent = data.pcBitrateMbps ? `${data.pcBitrateMbps} Mbps` : '0 Mbps';
+
+  const tel = data.telemetry || {};
+  if (tel.batteryLevel !== undefined) {
+    const icon = tel.batteryState === 'charging' ? '⚡' : '';
+    document.getElementById('mBat').textContent = `${icon}%${tel.batteryLevel}`;
+    const thMap = { nominal: 'Normal', fair: 'Ilık', serious: 'Sıcak', critical: 'Kritik' };
+    document.getElementById('mThermal').textContent = thMap[tel.thermalState] || 'Normal';
+  }
+
+  // Populate lenses from iPad capabilities
+  const caps = tel.capabilities || {};
+  if (Array.isArray(caps.lenses) && caps.lenses.length > 0) {
+    const sel = document.getElementById('lensSelect');
+    const curKey = caps.lenses.map(l => l.id).join('|');
+    if (sel.dataset.key !== curKey) {
+      sel.dataset.key = curKey;
+      sel.innerHTML = caps.lenses.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
+    }
+    if (data.settings && data.settings.lensId) sel.value = data.settings.lensId;
+  }
+
+  if (caps.minISO && caps.maxISO) {
+    const isoEl = document.getElementById('sIso');
+    isoEl.min = Math.round(caps.minISO);
+    isoEl.max = Math.round(caps.maxISO);
+  }
+  if (caps.maxZoomFactor) {
+    document.getElementById('sZoom').max = caps.maxZoomFactor.toFixed(1);
+  }
+
+  const s = data.settings || {};
+  setPillActive('resPills', s.resolution || '1080p');
+  setPillActive('fpsPills', s.fps || 60);
+  setPillActive('rotPills', s.rotation || 0);
+  setPillActive('expPills', s.exposureMode || 'auto');
+  setPillActive('focPills', s.focusMode || 'auto');
+  setPillActive('wbPills', s.whiteBalanceMode || 'auto');
+  setPillActive('colorPresets', s.colorPreset || 'natural');
+
+  document.getElementById('cMirror').checked = !!s.mirror;
+  document.getElementById('cFlipV').checked = !!s.flipVertical;
+  document.getElementById('cCenterStage').checked = !!s.centerStage;
+  document.getElementById('cStealth').checked = !!s.stealthMode;
+  document.getElementById('stabSelect').value = s.stabilization || 'off';
+  document.getElementById('stealthQuickBtn').className = s.stealthMode ? 'btn btn-primary' : 'btn';
+}
+
+async function loadUserPresets() {
+  const r = await fetch('/api/presets');
+  const data = await r.json();
+  const list = document.getElementById('userPresetList');
+  const entries = Object.entries(data.presets || {});
+  if (!entries.length) {
+    list.innerHTML = '<span style="color:var(--muted);font-size:12px;">Henüz kayıtlı profil yok.</span>';
+    return;
+  }
+  list.innerHTML = entries.map(([name, cfg]) => `
+    <div class="row" style="background:#0e121a;padding:7px 10px;border-radius:8px;border:1px solid var(--border);margin:0;">
+      <span style="font-weight:600;">${name}</span>
+      <div style="display:flex;gap:6px;">
+        <button class="btn" style="padding:4px 9px;" onclick='applyUserPreset(${JSON.stringify(cfg)})'>Yükle</button>
+        <button class="btn btn-danger" style="padding:4px 8px;" onclick='deleteUserPreset(${JSON.stringify(name)})'>Sil</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function applyUserPreset(cfg) {
+  pushSetting(cfg);
+  toast('Profil uygulandı!');
+}
+
+async function saveUserPreset() {
+  const name = document.getElementById('presetName').value.trim();
+  if (!name) return toast('Profil adı girin');
+  await fetch('/api/presets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name })
+  });
+  document.getElementById('presetName').value = '';
+  toast('Profil kaydedildi: ' + name);
+  loadUserPresets();
+}
+
+async function deleteUserPreset(name) {
+  await fetch('/api/presets/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name })
+  });
+  loadUserPresets();
+}
+
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onmessage = (ev) => {
+    try { syncUI(JSON.parse(ev.data)); } catch {}
+  };
+  ws.onclose = () => setTimeout(connectWS, 1500);
+}
+
+connectWS();
+loadUserPresets();
+</script>
+</body>
+</html>
