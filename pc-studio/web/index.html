@@ -106,8 +106,8 @@
     display: flex; flex-direction: column; overflow: hidden;
   }
   .tabs {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
-    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px;
+    padding: 10px 10px; border-bottom: 1px solid var(--border);
   }
   .tab {
     border: 0; background: transparent; color: var(--muted); padding: 8px 4px;
@@ -218,6 +218,7 @@
     <aside class="sidebar">
       <nav class="tabs">
         <button class="tab active" onclick="switchTab('camera', this)">Kamera</button>
+        <button class="tab" onclick="switchTab('ai', this)">✨ AI</button>
         <button class="tab" onclick="switchTab('pro', this)">Pro</button>
         <button class="tab" onclick="switchTab('color', this)">Renk</button>
         <button class="tab" onclick="switchTab('system', this)">Sistem</button>
@@ -307,6 +308,74 @@
           <div class="row">
             <label>3×3 Kadraj Izgarası (Önizleme)</label>
             <label class="switch"><input id="cGrid" type="checkbox" onchange="document.getElementById('gridOverlay').classList.toggle('show', this.checked); pushSetting({showGrid: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 1.5: AI BROADCAST STUDIO (DUAL ENGINE: AMD RX 9060 XT / IPAD NEURAL ENGINE) -->
+      <div id="tab-ai" class="tab-content">
+        <div class="section">
+          <h4 class="section-title">Yapay Zekâ İşlem Motoru</h4>
+          <div class="preset-grid" id="aiEnginePills">
+            <button class="preset-card active" data-val="pc" onclick="setAiEngine('pc')">PC (AMD GPU)<small id="aiProvLabel">RX 9060 XT DirectML</small></button>
+            <button class="preset-card" data-val="ipad" onclick="setAiEngine('ipad')">iPad Çipi<small>Apple Neural Engine (PC %0)</small></button>
+          </div>
+          <p style="color:var(--muted); margin:7px 0 0 0; font-size:11px; line-height:1.4;">
+            Oyun oynarken <b>iPad Çipi</b> seçerek PC'ye %0 yük bindirebilir; iPad pili için <b>PC (AMD GPU)</b> seçebilirsin.
+          </p>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Sanal Stüdyo Ana Işığı (Virtual Key Light)</h4>
+          <div class="slider-group">
+            <div class="slider-head"><span>Işık Gücü</span><span id="vKeyStr" class="slider-val">0%</span></div>
+            <input id="sKeyStr" type="range" min="0" max="1" step="0.02" value="0"
+              oninput="document.getElementById('vKeyStr').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({keyLightStrength: parseFloat(this.value)})" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Işık Sıcaklığı (Soğuk → Sıcak)</span><span id="vKeyWarm" class="slider-val">Doğal</span></div>
+            <input id="sKeyWarm" type="range" min="0" max="1" step="0.02" value="0.45"
+              oninput="updateKeyWarmLabel(this.value); pushSettingThrottled({keyLightWarmth: parseFloat(this.value)})" />
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Arka Plan Efektleri</h4>
+          <div class="row">
+            <label>Mod</label>
+            <div class="pill-group" id="bgModePills">
+              <button class="pill active" data-val="off" onclick="setBgMode('off')">Kapalı</button>
+              <button class="pill" data-val="blur" onclick="setBgMode('blur')">Bulanık</button>
+              <button class="pill" data-val="greenscreen" onclick="setBgMode('greenscreen')">Yeşil Perde</button>
+              <button class="pill" data-val="image" onclick="setBgMode('image')">Görsel</button>
+            </div>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Bulanıklık Şiddeti (Bokeh)</span><span id="vAiBlur" class="slider-val">0%</span></div>
+            <input id="sAiBlur" type="range" min="0" max="1" step="0.02" value="0"
+              oninput="document.getElementById('vAiBlur').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({portraitBlur: parseFloat(this.value), backgroundMode: parseFloat(this.value)>0.01 ? 'blur' : 'off'})" />
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label>Özel Arka Plan (PC)</label>
+            <input id="bgFileInput" type="file" accept="image/*" style="display:none;" onchange="uploadBgImage(this)" />
+            <button class="btn" onclick="document.getElementById('bgFileInput').click()">Görsel Seç...</button>
+          </div>
+        </div>
+
+        <div class="section">
+          <h4 class="section-title">Otomatik Kadraj & Yüz Takipli Vinyet</h4>
+          <div class="row">
+            <label>Auto Frame (Yüz Takibi)</label>
+            <label class="switch"><input id="cAutoFrame" type="checkbox" onchange="pushSetting({autoFrame: this.checked})"><span class="slider-toggle"></span></label>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head"><span>Auto Frame Yakınlaştırma</span><span id="vAutoZoom" class="slider-val">35%</span></div>
+            <input id="sAutoZoom" type="range" min="0" max="1" step="0.02" value="0.35"
+              oninput="document.getElementById('vAutoZoom').textContent=Math.round(this.value*100)+'%'; pushSettingThrottled({autoFrameZoom: parseFloat(this.value)})" />
+          </div>
+          <div class="row">
+            <label>Yüz Takipli Vinyet</label>
+            <label class="switch"><input id="cFaceVig" type="checkbox" onchange="pushSetting({faceTrackingVignette: this.checked, vignette: this.checked ? Math.max(state.settings.vignette || 0, 0.45) : state.settings.vignette})"><span class="slider-toggle"></span></label>
           </div>
         </div>
       </div>
@@ -631,6 +700,32 @@ function setWbMode(val) { setPillActive('wbPills', val); pushSetting({ whiteBala
 function setColorPreset(val) { setPillActive('colorPresets', val); pushSetting({ colorPreset: val }); }
 function setDenoise(val) { setPillActive('denoisePills', val); pushSetting({ pcDenoise: val }); }
 function setSharpen(val) { setPillActive('sharpenPills', val); pushSetting({ pcSharpen: val }); }
+function setAiEngine(val) {
+  setPillActive('aiEnginePills', val);
+  pushSetting({ aiEngine: val });
+  toast(val === 'pc' ? 'AI Motoru: PC (AMD RX 9060 XT DirectML)' : 'AI Motoru: iPad (Apple Neural Engine)');
+}
+function setBgMode(val) {
+  setPillActive('bgModePills', val);
+  const patch = { backgroundMode: val };
+  if (val === 'blur' && (state.settings.portraitBlur || 0) < 0.1) patch.portraitBlur = 0.55;
+  if (val === 'off') patch.portraitBlur = 0.0;
+  pushSetting(patch);
+}
+function updateKeyWarmLabel(v) {
+  const f = parseFloat(v);
+  const txt = f < 0.35 ? 'Soğuk' : (f > 0.65 ? 'Sıcak' : 'Doğal');
+  document.getElementById('vKeyWarm').textContent = txt + ' (' + Math.round(f * 100) + '%)';
+}
+async function uploadBgImage(input) {
+  if (!input.files || !input.files[0]) return;
+  const fd = new FormData();
+  fd.append('file', input.files[0]);
+  const r = await fetch('/api/upload-bg', { method: 'POST', body: fd });
+  const res = await r.json();
+  if (res.ok) toast('Arka plan görseli yüklendi!');
+  else toast(res.error || 'Görsel yüklenemedi');
+}
 function toggleStealth() {
   const next = !state.settings.stealthMode;
   document.getElementById('cStealth').checked = next;
@@ -706,7 +801,20 @@ function syncUI(data) {
   setPillActive('wbPills', s.whiteBalanceMode || 'auto');
   setPillActive('colorPresets', s.colorPreset || 'natural');
   setPillActive('denoisePills', s.pcDenoise || 'light');
-  setPillActive('sharpenPills', s.pcSharpen || 'medium');
+  setPillActive('sharpenPills', s.pcSharpen || 'off');
+  setPillActive('aiEnginePills', s.aiEngine || 'pc');
+  setPillActive('bgModePills', s.backgroundMode || 'off');
+  if (data.aiProvider) document.getElementById('aiProvLabel').textContent = data.aiProvider;
+  document.getElementById('cAutoFrame').checked = !!s.autoFrame;
+  document.getElementById('cFaceVig').checked = !!s.faceTrackingVignette;
+  if (s.keyLightStrength !== undefined && document.activeElement.id !== 'sKeyStr') {
+    document.getElementById('sKeyStr').value = s.keyLightStrength;
+    document.getElementById('vKeyStr').textContent = Math.round(s.keyLightStrength * 100) + '%';
+  }
+  if (s.portraitBlur !== undefined && document.activeElement.id !== 'sAiBlur') {
+    document.getElementById('sAiBlur').value = s.portraitBlur;
+    document.getElementById('vAiBlur').textContent = Math.round(s.portraitBlur * 100) + '%';
+  }
 
   document.getElementById('cMirror').checked = !!s.mirror;
   document.getElementById('cFlipV').checked = !!s.flipVertical;

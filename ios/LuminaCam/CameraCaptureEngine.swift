@@ -37,10 +37,18 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
 
     private lazy var segmentationRequest: VNGeneratePersonSegmentationRequest = {
         let req = VNGeneratePersonSegmentationRequest()
-        req.qualityLevel = .balanced
+        req.qualityLevel = .fast
         req.outputPixelFormat = kCVPixelFormatType_OneComponent8
         return req
     }()
+
+    private lazy var faceRequest: VNDetectFaceRectanglesRequest = {
+        return VNDetectFaceRectanglesRequest()
+    }()
+
+    private var gpuFrameIndex: Int = 0
+    private var smoothedFaceCenter = CGPoint(x: 0.5, y: 0.55)
+    private var smoothedFaceSize: CGFloat = 0.25
 
     private var pixelBufferPool: CVPixelBufferPool?
     private var poolWidth: Int = 0
@@ -483,28 +491,106 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
 
         var image = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = image.extent
+        let useIpadAI = (cfg.aiEngine == "ipad")
+        gpuFrameIndex += 1
 
-        // 1. Portrait Background Blur via Apple Vision Neural Engine
-        if cfg.portraitBlur > 0.01 {
+        // 0. Face tracking via Apple Neural Engine (every 3rd frame with smooth gimbal EMA)
+        if useIpadAI && (cfg.autoFrame || cfg.faceTrackingVignette || cfg.keyLightStrength > 0.01) {
+            if gpuFrameIndex % 3 == 1 {
+                let faceHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+                if (try? faceHandler.perform([faceRequest])) != nil,
+                   let face = faceRequest.results?.max(by: { ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height) }) {
+                    let targetX = face.boundingBox.midX
+                    let targetY = face.boundingBox.midY
+                    let alpha: CGFloat = 0.14
+                    smoothedFaceCenter.x += (targetX - smoothedFaceCenter.x) * alpha
+                    smoothedFaceCenter.y += (targetY - smoothedFaceCenter.y) * alpha
+                    smoothedFaceSize += (face.boundingBox.width - smoothedFaceSize) * alpha
+                }
+            }
+        }
+
+        // 1. Person Segmentation Mask (Background Blur / Green Screen / Virtual Key Light)
+        let needsMask = useIpadAI && (
+            cfg.backgroundMode == "blur"
+            || cfg.backgroundMode == "greenscreen"
+            || cfg.portraitBlur > 0.01
+            || cfg.keyLightStrength > 0.01
+        )
+        var personMaskImage: CIImage? = nil
+        if needsMask {
             let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
             if (try? handler.perform([segmentationRequest])) != nil,
                let maskPixelBuffer = segmentationRequest.results?.first?.pixelBuffer {
-                var maskImage = CIImage(cvPixelBuffer: maskPixelBuffer)
-                let scaleX = extent.width / maskImage.extent.width
-                let scaleY = extent.height / maskImage.extent.height
-                maskImage = maskImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                var maskImg = CIImage(cvPixelBuffer: maskPixelBuffer)
+                let scaleX = extent.width / maskImg.extent.width
+                let scaleY = extent.height / maskImg.extent.height
+                maskImg = maskImg.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                personMaskImage = maskImg
+            }
+        }
 
-                let blurRadius = cfg.portraitBlur * 28.0
+        // 1a. Virtual Key Light (Studio softbox relighting on foreground person + face glow)
+        if useIpadAI && cfg.keyLightStrength > 0.01 {
+            let strength = cfg.keyLightStrength
+            let targetTemp = 7600.0 - (cfg.keyLightWarmth * 3400.0) // 0=cool 7600K .. 1=warm 4200K
+            var lit = image
+                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: strength * 0.65])
+                .applyingFilter("CIColorControls", parameters: [
+                    kCIInputBrightnessKey: strength * 0.04,
+                    kCIInputContrastKey: 1.0 + strength * 0.08,
+                    kCIInputSaturationKey: 1.0 + strength * 0.05
+                ])
+                .applyingFilter("CITemperatureAndTint", parameters: [
+                    "inputNeutral": CIVector(x: 6500, y: 0),
+                    "inputTargetNeutral": CIVector(x: targetTemp, y: 0)
+                ])
+            if let mask = personMaskImage {
+                image = lit.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: image,
+                    kCIInputMaskImageKey: mask
+                ])
+            } else {
+                image = lit
+            }
+        }
+
+        // 1b. Background Blur or Virtual Green Screen
+        if useIpadAI, let mask = personMaskImage {
+            if cfg.backgroundMode == "greenscreen" {
+                let greenBG = CIImage(color: CIColor(red: 0.0, green: 1.0, blue: 0.0)).cropped(to: extent)
+                image = image.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: greenBG,
+                    kCIInputMaskImageKey: mask
+                ])
+            } else if cfg.backgroundMode == "blur" || cfg.portraitBlur > 0.01 {
+                let blurAmount = max(cfg.portraitBlur, cfg.backgroundMode == "blur" ? 0.55 : 0.0)
+                let blurRadius = blurAmount * 28.0
                 let blurredBG = image
                     .clampedToExtent()
                     .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
                     .cropped(to: extent)
-
                 image = image.applyingFilter("CIBlendWithMask", parameters: [
                     kCIInputBackgroundImageKey: blurredBG,
-                    kCIInputMaskImageKey: maskImage
+                    kCIInputMaskImageKey: mask
                 ])
             }
+        }
+
+        // 1c. Auto Frame (Smooth face-centered digital zoom)
+        if useIpadAI && cfg.autoFrame {
+            let zoomFactor = CGFloat(1.15 + max(0.0, min(1.0, cfg.autoFrameZoom)) * 1.15)
+            let cropW = extent.width / zoomFactor
+            let cropH = extent.height / zoomFactor
+            var originX = smoothedFaceCenter.x * extent.width - cropW / 2.0
+            var originY = smoothedFaceCenter.y * extent.height - cropH / 2.0
+            originX = max(0, min(extent.width - cropW, originX))
+            originY = max(0, min(extent.height - cropH, originY))
+            let cropRect = CGRect(x: originX, y: originY, width: cropW, height: cropH)
+            image = image
+                .cropped(to: cropRect)
+                .transformed(by: CGAffineTransform(translationX: -originX, y: -originY))
+                .transformed(by: CGAffineTransform(scaleX: extent.width / cropW, y: extent.height / cropH))
         }
 
         // 2. Color Presets
@@ -567,12 +653,22 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
             ])
         }
 
-        // 6. Vignette
+        // 6. Vignette (Static or Face-Tracking Spotlight)
         if vig > 0.01 {
-            image = image.applyingFilter("CIVignette", parameters: [
-                kCIInputIntensityKey: vig * 1.4,
-                kCIInputRadiusKey: 1.5
-            ])
+            if useIpadAI && cfg.faceTrackingVignette {
+                let cx = smoothedFaceCenter.x * extent.width
+                let cy = smoothedFaceCenter.y * extent.height
+                image = image.applyingFilter("CIVignetteEffect", parameters: [
+                    kCIInputCenterKey: CIVector(x: cx, y: cy),
+                    kCIInputIntensityKey: min(1.0, vig * 1.1),
+                    kCIInputRadiusKey: min(extent.width, extent.height) * 0.48
+                ])
+            } else {
+                image = image.applyingFilter("CIVignette", parameters: [
+                    kCIInputIntensityKey: vig * 1.4,
+                    kCIInputRadiusKey: 1.5
+                ])
+            }
         }
 
         // 7. Vertical flip if requested

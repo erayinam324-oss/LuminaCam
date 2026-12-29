@@ -4,3 +4,5 @@ numpy>=1.26.0
 Pillow>=10.0.0
 pyvirtualcam>=0.11.0
 pymobiledevice3>=4.0.0
+onnxruntime-directml>=1.19.0
+opencv-python-headless>=4.10.0

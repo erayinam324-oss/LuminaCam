@@ -20,6 +20,8 @@ import numpy as np
 from aiohttp import web, WSMsgType
 from PIL import Image, ImageDraw, ImageFont
 
+from ai_effects import AIBroadcastEngine
+
 try:
     import pyvirtualcam
     HAS_VIRTUALCAM = True
@@ -56,6 +58,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "wbTemperature": 5200.0,
     "wbTint": 0.0,
     "portraitBlur": 0.0,
+    "aiEngine": "pc",
+    "backgroundMode": "off",
+    "keyLightStrength": 0.0,
+    "keyLightWarmth": 0.45,
+    "autoFrame": False,
+    "autoFrameZoom": 0.35,
+    "faceTrackingVignette": False,
     "brightness": 0.0,
     "contrast": 1.0,
     "saturation": 1.0,
@@ -174,6 +183,7 @@ class LuminaStudioCore:
         self._ctrl_lock = threading.Lock()
 
         self.usb_bridge = USBMuxForwarder()
+        self.ai_engine = AIBroadcastEngine()
 
     def _make_standby_jpeg(self) -> bytes:
         img = Image.new("RGB", (1280, 720), (13, 15, 20))
@@ -208,6 +218,7 @@ class LuminaStudioCore:
             "activeCodec": self.active_codec,
             "usbBridgeActive": self.usb_bridge.active,
             "usbBridgeError": self.usb_bridge.last_error,
+            "aiProvider": self.ai_engine.provider_name,
             "settings": self.settings,
             "telemetry": self.telemetry,
         }
@@ -488,6 +499,20 @@ class LuminaStudioCore:
         self.decoded_width = w
         self.decoded_height = h
 
+        if self.ai_engine.needs_pc_ai(self.settings):
+            # Cap AI compositing resolution at 1920x1080 so RX 9060 XT DirectML stays silky smooth even on 4K input
+            if w > 1920:
+                pw = 1920
+                ph = (int(h * 1920 / w) // 2) * 2
+                rgb_in = av_frame.reformat(width=pw, height=ph, format="rgb24").to_ndarray()
+                w, h = pw, ph
+            else:
+                rgb_in = av_frame.to_ndarray(format="rgb24")
+            rgb_out = self.ai_engine.process_rgb(rgb_in, self.settings)
+            av_frame = av.VideoFrame.from_ndarray(rgb_out, format="rgb24").reformat(format="nv12")
+            self.decoded_width = w
+            self.decoded_height = h
+
         if self.virtualcam_enabled:
             # Zero RGB conversion: pass NV12 straight into OBS Virtual Camera!
             nv12 = av_frame.to_ndarray(format="nv12")
@@ -743,11 +768,16 @@ class LuminaStudioCore:
                             if msg.get("type") == "telemetry":
                                 self.telemetry = msg
                                 if isinstance(msg.get("settings"), dict):
-                                    keep_denoise = self.settings.get("pcDenoise", "light")
-                                    keep_sharpen = self.settings.get("pcSharpen", "medium")
+                                    pc_keys = (
+                                        "pcDenoise", "pcSharpen", "aiEngine", "backgroundMode",
+                                        "keyLightStrength", "keyLightWarmth", "autoFrame",
+                                        "autoFrameZoom", "faceTrackingVignette",
+                                    )
+                                    saved_pc = {k: self.settings.get(k, DEFAULT_SETTINGS[k]) for k in pc_keys}
                                     self.settings.update(msg["settings"])
-                                    self.settings["pcDenoise"] = keep_denoise
-                                    self.settings["pcSharpen"] = keep_sharpen
+                                    for k, v in saved_pc.items():
+                                        if k not in msg["settings"]:
+                                            self.settings[k] = v
                                 self.notify_ui()
                         except Exception:
                             pass
@@ -943,6 +973,18 @@ async def api_test_pattern(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def api_upload_bg(request: web.Request) -> web.Response:
+    reader = await request.multipart()
+    field = await reader.next()
+    if field is None:
+        return web.json_response({"ok": False, "error": "Görsel bulunamadı."})
+    data = await field.read(decode=False)
+    ok = core.ai_engine.set_background_image_bytes(data)
+    if ok:
+        core.update_settings({"backgroundMode": "image", "aiEngine": "pc"})
+    return web.json_response({"ok": ok})
+
+
 async def api_presets_get(_: web.Request) -> web.Response:
     return web.json_response({"presets": load_presets()})
 
@@ -990,6 +1032,7 @@ def create_app() -> web.Application:
     app.router.add_post("/api/disconnect", api_disconnect)
     app.router.add_post("/api/virtualcam", api_virtualcam)
     app.router.add_post("/api/test-pattern", api_test_pattern)
+    app.router.add_post("/api/upload-bg", api_upload_bg)
     app.router.add_get("/api/presets", api_presets_get)
     app.router.add_post("/api/presets", api_presets_save)
     app.router.add_post("/api/presets/delete", api_presets_delete)

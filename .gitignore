@@ -9,3 +9,5 @@ pc-studio/presets.json
 .venv/
 venv/
 tools/
+pc-studio/models/
+pc-studio/custom_bg.jpg

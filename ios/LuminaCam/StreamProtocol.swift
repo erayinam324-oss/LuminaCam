@@ -52,23 +52,39 @@ struct CameraSettings: Codable, Equatable {
     var wbTemperature: Float = 5200       // 2500 .. 8000 K
     var wbTint: Float = 0                 // -150 .. 150
 
-    // Portrait & Color Grading (Metal GPU)
-    var portraitBlur: Double = 0.0        // 0.0 (off) .. 1.0 (strong bokeh)
-    var brightness: Double = 0.0          // -0.5 .. 0.5
-    var contrast: Double = 1.0            // 0.5 .. 1.8
-    var saturation: Double = 1.0          // 0.0 .. 2.0
-    var sharpness: Double = 0.0           // 0.0 .. 2.0
-    var warmth: Double = 0.0              // -1.0 .. 1.0
-    var vignette: Double = 0.0            // 0.0 .. 1.0
-    var colorPreset: String = "natural"   // natural, studio, warm, moody, highkey, noir
+    // Portrait & Broadcast AI + Color Grading (Metal GPU / Apple Neural Engine)
+    var aiEngine: String = "pc"            // "pc" (AMD RX 9060 XT DirectML) or "ipad" (Apple Neural Engine)
+    var backgroundMode: String = "off"     // "off", "blur", "greenscreen", "image"
+    var portraitBlur: Double = 0.0         // 0.0 (off) .. 1.0 (strong bokeh)
+    var keyLightStrength: Double = 0.0     // 0.0 .. 1.0 (Virtual Key Light)
+    var keyLightWarmth: Double = 0.45      // 0.0 (cool) .. 1.0 (warm)
+    var autoFrame: Bool = false            // Face-tracking Auto Frame (works on Back 4K!)
+    var autoFrameZoom: Double = 0.35       // 0.0 .. 1.0
+    var faceTrackingVignette: Bool = false // Spotlight follows face
+
+    var brightness: Double = 0.0           // -0.5 .. 0.5
+    var contrast: Double = 1.0             // 0.5 .. 1.8
+    var saturation: Double = 1.0           // 0.0 .. 2.0
+    var sharpness: Double = 0.0            // 0.0 .. 2.0
+    var warmth: Double = 0.0               // -1.0 .. 1.0
+    var vignette: Double = 0.0             // 0.0 .. 1.0
+    var colorPreset: String = "natural"    // natural, studio, warm, moody, highkey, noir
 
     // Hardware extras & Power
-    var torchLevel: Float = 0.0           // 0.0 .. 1.0
-    var stealthMode: Bool = false         // Turns off preview + dims screen to 0%
+    var torchLevel: Float = 0.0            // 0.0 .. 1.0
+    var stealthMode: Bool = false          // Turns off preview + dims screen to 0%
     var showGrid: Bool = false
 
     var needsGPUProcessing: Bool {
-        return portraitBlur > 0.01
+        let ipadAI = (aiEngine == "ipad") && (
+            portraitBlur > 0.01
+            || backgroundMode == "blur"
+            || backgroundMode == "greenscreen"
+            || keyLightStrength > 0.01
+            || autoFrame
+            || faceTrackingVignette
+        )
+        return ipadAI
             || abs(brightness) > 0.005
             || abs(contrast - 1.0) > 0.005
             || abs(saturation - 1.0) > 0.005
