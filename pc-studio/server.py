@@ -77,6 +77,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "stealthMode": False,
     "showGrid": False,
     "pcDenoise": "medium",
+    "pcSuperRes": "enhance",
     "pcSharpen": "off",
 }
 
@@ -533,10 +534,11 @@ class LuminaStudioCore:
             try:
                 nv12, w, h = pending
 
-                # 1. Zero-latency AMD RX 9060 XT OpenCL GPU Video Noise Removal directly on NV12 (~4.6ms @ 1080p, 0 frames delay!)
+                # 1. Zero-latency AMD RX 9060 XT OpenCL GPU Video Noise Removal + FSR-RCAS Super Resolution directly on NV12!
                 d_mode = str(self.settings.get("pcDenoise", "medium"))
-                if d_mode != "off":
-                    nv12 = self.gpu_denoiser.process_nv12(nv12, w, h, d_mode)
+                sr_mode = str(self.settings.get("pcSuperRes", "enhance"))
+                if d_mode != "off" or sr_mode != "off":
+                    nv12, w, h = self.gpu_denoiser.process_nv12(nv12, w, h, d_mode, sr_mode)
                 elif self.gpu_denoiser._initialized:
                     self.gpu_denoiser.reset()
 
@@ -848,7 +850,7 @@ class LuminaStudioCore:
                                 self.telemetry = msg
                                 if isinstance(msg.get("settings"), dict):
                                     pc_keys = (
-                                        "pcDenoise", "pcSharpen", "aiEngine", "backgroundMode",
+                                        "pcDenoise", "pcSuperRes", "pcSharpen", "aiEngine", "backgroundMode",
                                         "keyLightStrength", "keyLightWarmth", "autoFrame",
                                         "autoFrameZoom", "faceTrackingVignette",
                                     )

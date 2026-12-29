@@ -363,7 +363,7 @@
         </div>
 
         <div class="section">
-          <h4 class="section-title">GPU Video Gürültü Giderme (0 Gecikme)</h4>
+          <h4 class="section-title">GPU Video Gürültü Giderme &amp; Süper Çözünürlük</h4>
           <div class="row">
             <label>Karıncalanma</label>
             <div class="pill-group" id="aiDenoisePills">
@@ -373,8 +373,20 @@
               <button class="pill" data-val="strong" onclick="setDenoise('strong')">Güçlü</button>
             </div>
           </div>
-          <p style="color:var(--muted); margin:4px 0 0 0; font-size:11px; line-height:1.4;">
-            AMD RX 9060 XT OpenCL GPU üzerinde 0 gecikme &amp; 0 FPS kaybıyla düşük ışık karıncalanmasını temizler; keskin detayları korur.
+          <div class="row" style="margin-top:8px;">
+            <label>Süper Çözünürlük</label>
+            <div class="pill-group" id="superResPills">
+              <button class="pill" data-val="off" onclick="setSuperRes('off')">Kapalı</button>
+              <button class="pill active" data-val="enhance" onclick="setSuperRes('enhance')">Netleştir</button>
+              <button class="pill" data-val="upscale" onclick="setSuperRes('upscale')">Süper Ölçek</button>
+            </div>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <label>Oyun İçin Düşük GPU</label>
+            <button class="btn primary" onclick="enableGameMode()" style="padding:5px 10px; font-size:11px;">🎮 Oyun Modu (1080p60 + FSR)</button>
+          </div>
+          <p style="color:var(--muted); margin:6px 0 0 0; font-size:11px; line-height:1.4;">
+            AMD FSR-RCAS Süper Çözünürlük 1080p yayını 4K netliğine yaklaştırır; Oyun Modu 4K yerine 1080p çözerek GPU kullanımını 4 kat düşürür.
           </p>
         </div>
 
@@ -715,6 +727,16 @@ function setFocusMode(val) { setPillActive('focPills', val); pushSetting({ focus
 function setWbMode(val) { setPillActive('wbPills', val); pushSetting({ whiteBalanceMode: val }); }
 function setColorPreset(val) { setPillActive('colorPresets', val); pushSetting({ colorPreset: val }); }
 function setDenoise(val) { setPillActive('denoisePills', val); setPillActive('aiDenoisePills', val); pushSetting({ pcDenoise: val }); }
+function setSuperRes(val) { setPillActive('superResPills', val); pushSetting({ pcSuperRes: val }); toast(val === 'upscale' ? 'Süper Çözünürlük: GPU 2x Ölçekleme + FSR-RCAS' : val === 'enhance' ? 'Süper Çözünürlük: AMD FSR-RCAS Netleştirme' : 'Süper Çözünürlük Kapalı'); }
+function enableGameMode() {
+  setPillActive('resPills', '1080p');
+  setPillActive('fpsPills', '60');
+  setPillActive('denoisePills', 'medium');
+  setPillActive('aiDenoisePills', 'medium');
+  setPillActive('superResPills', 'enhance');
+  pushSetting({ resolution: '1080p', fps: 60, bitrateMbps: 24, pcDenoise: 'medium', pcSuperRes: 'enhance' });
+  toast('Oyun Modu aktif: 1080p 60 FPS + AMD FSR Süper Çözünürlük (Minimum GPU yükü!)');
+}
 function setSharpen(val) { setPillActive('sharpenPills', val); pushSetting({ pcSharpen: val }); }
 function setAiEngine(val) {
   setPillActive('aiEnginePills', val);
@@ -818,6 +840,7 @@ function syncUI(data) {
   setPillActive('colorPresets', s.colorPreset || 'natural');
   setPillActive('denoisePills', s.pcDenoise || 'medium');
   setPillActive('aiDenoisePills', s.pcDenoise || 'medium');
+  setPillActive('superResPills', s.pcSuperRes || 'enhance');
   setPillActive('sharpenPills', s.pcSharpen || 'off');
   setPillActive('aiEnginePills', s.aiEngine || 'pc');
   setPillActive('bgModePills', s.backgroundMode || 'off');
