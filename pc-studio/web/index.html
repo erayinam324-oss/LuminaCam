@@ -655,17 +655,21 @@ function syncUI(data) {
     document.getElementById('mThermal').textContent = thMap[tel.thermalState] || 'Normal';
   }
 
-  // Populate lenses from iPad capabilities
+  // Populate lenses from iPad capabilities (with iPad fallback if telemetry list was empty)
   const caps = tel.capabilities || {};
-  if (Array.isArray(caps.lenses) && caps.lenses.length > 0) {
-    const sel = document.getElementById('lensSelect');
-    const curKey = caps.lenses.map(l => l.id).join('|');
-    if (sel.dataset.key !== curKey) {
-      sel.dataset.key = curKey;
-      sel.innerHTML = caps.lenses.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
-    }
-    if (data.settings && data.settings.lensId) sel.value = data.settings.lensId;
+  const fallbackLenses = [
+    { id: 'com.apple.avfoundation.avcapturedevice.built-in_video:0', name: 'Arka Ana Kamera (12 MP)' },
+    { id: 'com.apple.avfoundation.avcapturedevice.built-in_video:1', name: 'Ön Ultra Geniş (Center Stage)' },
+    { id: 'com.apple.avfoundation.avcapturedevice.built-in_video:2', name: 'Ön Geniş Açı' }
+  ];
+  const lensList = (Array.isArray(caps.lenses) && caps.lenses.length > 0) ? caps.lenses : fallbackLenses;
+  const sel = document.getElementById('lensSelect');
+  const curKey = lensList.map(l => l.id).join('|');
+  if (sel.dataset.key !== curKey) {
+    sel.dataset.key = curKey;
+    sel.innerHTML = lensList.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
   }
+  if (data.settings && data.settings.lensId) sel.value = data.settings.lensId;
 
   if (caps.minISO && caps.maxISO) {
     const isoEl = document.getElementById('sIso');

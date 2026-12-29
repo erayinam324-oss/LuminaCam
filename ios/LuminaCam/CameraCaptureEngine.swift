@@ -22,6 +22,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
     private var videoOutput = AVCaptureVideoDataOutput()
     private var currentDevice: AVCaptureDevice?
     private var availableDevices: [AVCaptureDevice] = []
+    private var discoveredLenses: [LensInfo] = []
 
     // GPU image processor (Metal-backed CIContext) & Vision person segmentation
     private lazy var ciContext: CIContext = {
@@ -190,6 +191,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
             }
         }
 
+        self.discoveredLenses = lensInfos
         DispatchQueue.main.async {
             self.capabilities.lenses = lensInfos
         }
@@ -331,6 +333,7 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
     private func updateCapabilities(for device: AVCaptureDevice) {
         let fmt = device.activeFormat
         var caps = capabilities
+        caps.lenses = discoveredLenses
         caps.minISO = fmt.minISO
         caps.maxISO = fmt.maxISO
         caps.minExposureDurationSec = max(0.0001, CMTimeGetSeconds(fmt.minExposureDuration))
