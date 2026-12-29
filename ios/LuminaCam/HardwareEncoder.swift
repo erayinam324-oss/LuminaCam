@@ -26,7 +26,7 @@ final class HardwareEncoder {
             self.width = Int32(max(320, width))
             self.height = Int32(max(240, height))
             self.fps = max(15, min(60, fps))
-            self.bitrateMbps = max(4.0, min(60.0, bitrateMbps))
+            self.bitrateMbps = max(4.0, min(150.0, bitrateMbps))
             self.codecName = (codec == "h264") ? "h264" : "hevc"
             self.recreateSessionLocked()
         }

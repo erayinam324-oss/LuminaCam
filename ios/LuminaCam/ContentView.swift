@@ -476,7 +476,7 @@ struct OnDeviceSettingsSheet: View {
                     }
                     VStack(alignment: .leading) {
                         Text("Bitrate: \(Int(studio.camera.settings.bitrateMbps)) Mbps")
-                        Slider(value: binding(\.bitrateMbps), in: 4...60, step: 2)
+                        Slider(value: binding(\.bitrateMbps), in: 4...150, step: 2)
                     }
                 }
 
