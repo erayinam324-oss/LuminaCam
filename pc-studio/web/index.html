@@ -516,6 +516,7 @@ function switchTab(id, btn) {
 
 function setConnMode(mode) {
   connMode = mode;
+  localStorage.setItem('lcam_mode', mode);
   document.getElementById('modeUsb').classList.toggle('active', mode === 'usb');
   document.getElementById('modeWifi').classList.toggle('active', mode === 'wifi');
   document.getElementById('hostInput').style.display = mode === 'wifi' ? 'inline-block' : 'none';
@@ -527,6 +528,7 @@ async function toggleConnect() {
     return;
   }
   const host = document.getElementById('hostInput').value.trim();
+  if (host) localStorage.setItem('lcam_host', host);
   const r = await fetch('/api/connect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -816,6 +818,11 @@ function connectWS() {
   };
   ws.onclose = () => setTimeout(connectWS, 1200);
 }
+
+const savedHost = localStorage.getItem('lcam_host');
+if (savedHost) document.getElementById('hostInput').value = savedHost;
+const savedMode = localStorage.getItem('lcam_mode');
+if (savedMode) setConnMode(savedMode);
 
 connectWS();
 loadUserPresets();

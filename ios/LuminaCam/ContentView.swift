@@ -43,8 +43,8 @@ final class StudioController: ObservableObject {
             }
         }
 
-        encoder.onEncodedFrame = { [weak self] data, isKeyframe, frameType in
-            self?.server.broadcastVideoFrame(data, isKeyframe: isKeyframe, frameType: frameType)
+        encoder.onEncodedPacket = { [weak self] packet, isKeyframe in
+            self?.server.broadcastPreframedPacket(packet, isKeyframe: isKeyframe)
         }
 
         server.onRequestKeyframe = { [weak self] in
@@ -122,7 +122,8 @@ final class StudioController: ObservableObject {
 
     private func startTelemetryTimer() {
         telemetryTimer?.invalidate()
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        // 2-second telemetry interval halves Wi-Fi control wakeups and SwiftUI redraws (setting changes still push instantly)
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.pushTelemetry()
         }
     }
@@ -148,9 +149,10 @@ final class StudioController: ObservableObject {
         @unknown default: thermal = "nominal"; thermalTR = "Normal"
         }
 
-        batteryLevel = batPct
-        batteryStateText = batState == "charging" ? "Şarjda" : (batState == "full" ? "Dolu" : "Pilde")
-        thermalStateText = thermalTR
+        let newBatText = batState == "charging" ? "Şarjda" : (batState == "full" ? "Dolu" : "Pilde")
+        if batteryLevel != batPct { batteryLevel = batPct }
+        if batteryStateText != newBatText { batteryStateText = newBatText }
+        if thermalStateText != thermalTR { thermalStateText = thermalTR }
 
         let payload = TelemetryPayload(
             deviceName: UIDevice.current.name,

@@ -58,6 +58,8 @@ final class CameraCaptureEngine: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // Never power up the audio DSP / microphone subsystem — saves battery!
+        session.automaticallyConfiguresApplicationAudioSession = false
         discoverLenses()
     }
 
@@ -588,16 +590,18 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-        // Update FPS stats once per second
+        // Update FPS stats every 2 seconds (cuts unnecessary SwiftUI main-thread wakeups in half)
         frameCounter += 1
         let now = CFAbsoluteTimeGetCurrent()
         let dt = now - lastFpsCheck
-        if dt >= 1.0 {
-            let measured = Double(frameCounter) / dt
+        if dt >= 2.0 {
+            let measured = (Double(frameCounter) / dt * 10).rounded() / 10
             frameCounter = 0
             lastFpsCheck = now
             DispatchQueue.main.async {
-                self.actualFps = measured
+                if abs(self.actualFps - measured) >= 0.3 {
+                    self.actualFps = measured
+                }
             }
         }
 
@@ -606,6 +610,12 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         if cfg.needsGPUProcessing {
             finalBuffer = processFrameOnGPU(pixelBuffer, cfg: cfg)
         } else {
+            // Release 4K GPU pool immediately when filters are off to save RAM & power
+            if pixelBufferPool != nil {
+                pixelBufferPool = nil
+                poolWidth = 0
+                poolHeight = 0
+            }
             finalBuffer = pixelBuffer
         }
 

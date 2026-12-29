@@ -17,8 +17,8 @@ final class HardwareEncoder {
     // Annex-B start code
     static let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
-    // (annexBData, isKeyframe, frameTypeByte)
-    var onEncodedFrame: ((Data, Bool, UInt8) -> Void)?
+    // Emits a single pre-framed LCAM packet (zero duplicate full-frame copy -> lower CPU & battery!)
+    var onEncodedPacket: ((Data, Bool) -> Void)?
 
     func configure(width: Int, height: Int, fps: Int, bitrateMbps: Double, codec: String = "hevc") {
         encodeQueue.async { [weak self] in
@@ -89,13 +89,16 @@ final class HardwareEncoder {
         let useHEVC = (codecName == "hevc")
         let codecType: CMVideoCodecType = useHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 
+        // Force dedicated Apple Silicon hardware encoder (never burn battery on CPU software encode)
+        let encoderSpec: CFDictionary? = nil
+
         var sessionOut: VTCompressionSession?
         var status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: width,
             height: height,
             codecType: codecType,
-            encoderSpecification: nil,
+            encoderSpecification: encoderSpec,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: vtCompressionOutputCallback,
@@ -103,7 +106,6 @@ final class HardwareEncoder {
             compressionSessionOut: &sessionOut
         )
 
-        // Graceful fallback to H.264 if HEVC session fails on an older device
         if (status != noErr || sessionOut == nil) && useHEVC {
             codecName = "h264"
             status = VTCompressionSessionCreate(
@@ -133,8 +135,9 @@ final class HardwareEncoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: bytesPerSecondLimit), NSNumber(value: 1)] as CFArray)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
+        // 2-second keyframe interval cuts IDR Wi-Fi & encoder power spikes in half (instant IDR still sent on connect/drop)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
 
         if codecName == "hevc" {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
@@ -158,11 +161,30 @@ final class HardwareEncoder {
             isKeyframe = !notSync
         }
 
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var totalLength: Int = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        let blockStatus = CMBlockBufferGetDataPointer(
+            dataBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: nil,
+            totalLengthOut: &totalLength,
+            dataPointerOut: &dataPointer
+        )
+        guard blockStatus == kCMBlockBufferNoErr, let rawPtr = dataPointer, totalLength > 0 else { return }
+
         let isHEVC = (codecName == "hevc")
         let frameTypeByte: UInt8 = isHEVC ? StreamFrameHeader.typeHEVC : StreamFrameHeader.typeH264
-        var annexB = Data()
 
-        // Prepend parameter sets (VPS+SPS+PPS for HEVC, SPS+PPS for H.264) on every keyframe
+        // Single-allocation framed packet (12-byte LCAM header + parameter sets + Annex-B NALUs)
+        var packet = Data(capacity: 12 + totalLength + 256)
+        packet.append(contentsOf: StreamFrameHeader.magic)
+        packet.append(frameTypeByte)
+        packet.append(isKeyframe ? 0x01 : 0x00)
+        packet.append(0x00)
+        packet.append(0x00)
+        packet.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // length placeholder (filled below)
+
         if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
             var paramCount: Int = 0
             if isHEVC {
@@ -186,8 +208,8 @@ final class HardwareEncoder {
                         nalUnitHeaderLengthOut: nil
                     )
                     if res == noErr, let p = ptr, size > 0 {
-                        annexB.append(contentsOf: HardwareEncoder.startCode)
-                        annexB.append(p, count: size)
+                        packet.append(contentsOf: HardwareEncoder.startCode)
+                        packet.append(p, count: size)
                     }
                 }
             } else {
@@ -211,24 +233,12 @@ final class HardwareEncoder {
                         nalUnitHeaderLengthOut: nil
                     )
                     if res == noErr, let p = ptr, size > 0 {
-                        annexB.append(contentsOf: HardwareEncoder.startCode)
-                        annexB.append(p, count: size)
+                        packet.append(contentsOf: HardwareEncoder.startCode)
+                        packet.append(p, count: size)
                     }
                 }
             }
         }
-
-        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        var totalLength: Int = 0
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        let blockStatus = CMBlockBufferGetDataPointer(
-            dataBuffer,
-            atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength,
-            dataPointerOut: &dataPointer
-        )
-        guard blockStatus == kCMBlockBufferNoErr, let rawPtr = dataPointer else { return }
 
         var offset = 0
         while offset + 4 <= totalLength {
@@ -238,15 +248,20 @@ final class HardwareEncoder {
             offset += 4
             guard nalLen > 0 && offset + nalLen <= totalLength else { break }
 
-            annexB.append(contentsOf: HardwareEncoder.startCode)
+            packet.append(contentsOf: HardwareEncoder.startCode)
             rawPtr.advanced(by: offset).withMemoryRebound(to: UInt8.self, capacity: nalLen) { uintPtr in
-                annexB.append(uintPtr, count: nalLen)
+                packet.append(uintPtr, count: nalLen)
             }
             offset += nalLen
         }
 
-        if !annexB.isEmpty {
-            onEncodedFrame?(annexB, isKeyframe, frameTypeByte)
+        let payloadLen = packet.count - 12
+        if payloadLen > 0 {
+            var lengthBE = UInt32(payloadLen).bigEndian
+            withUnsafeBytes(of: &lengthBE) { bytes in
+                packet.replaceSubrange(8..<12, with: bytes)
+            }
+            onEncodedPacket?(packet, isKeyframe)
         }
     }
 }

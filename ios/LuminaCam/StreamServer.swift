@@ -175,10 +175,9 @@ final class StreamServer: ObservableObject {
         }
     }
 
-    func broadcastVideoFrame(_ encodedData: Data, isKeyframe: Bool, frameType: UInt8) {
+    func broadcastPreframedPacket(_ packet: Data, isKeyframe: Bool) {
         networkQueue.async { [weak self] in
             guard let self = self, !self.videoClients.isEmpty else { return }
-            let packet = StreamFrameHeader.pack(type: frameType, isKeyframe: isKeyframe, payload: encodedData)
 
             for client in self.videoClients.values {
                 // Zero-ghosting rule: if a client ever dropped a frame, NEVER send P-frames until a clean IDR keyframe arrives
