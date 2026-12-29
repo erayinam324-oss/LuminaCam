@@ -7,6 +7,7 @@ final class StudioController: ObservableObject {
     let camera = CameraCaptureEngine()
     let encoder = HardwareEncoder()
     let server = StreamServer()
+    let webRTC = WebRTCServer()
 
     @Published var batteryLevel: Int = 100
     @Published var batteryStateText: String = "Bilinmiyor"
@@ -31,8 +32,14 @@ final class StudioController: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        webRTC.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         camera.onFormatChanged = { [weak self] w, h, fps, bitrate, codec in
             self?.encoder.configure(width: w, height: h, fps: fps, bitrateMbps: bitrate, codec: codec)
+            self?.webRTC.configure(fps: fps, bitrateMbps: bitrate)
         }
 
         camera.onPixelBuffer = { [weak self] pb, pts in
@@ -40,6 +47,9 @@ final class StudioController: ObservableObject {
             // Only encode when a PC client is actually connected — massive battery savings when idle!
             if self.server.videoClientCount > 0 {
                 self.encoder.encode(pixelBuffer: pb, presentationTimeStamp: pts)
+            }
+            if self.webRTC.hasActivePeers {
+                self.webRTC.pushFrame(pixelBuffer: pb, presentationTimeStamp: pts)
             }
         }
 
@@ -68,6 +78,7 @@ final class StudioController: ObservableObject {
     func start() {
         camera.checkPermissionsAndStart()
         server.start()
+        webRTC.start()
         startTelemetryTimer()
     }
 
@@ -77,6 +88,7 @@ final class StudioController: ObservableObject {
         camera.stopSession()
         encoder.stop()
         server.stop()
+        webRTC.stop()
     }
 
     func setStealthMode(_ enabled: Bool) {

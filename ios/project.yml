@@ -12,8 +12,13 @@ settings:
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
-    MARKETING_VERSION: "1.6.0"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.7.0"
+    CURRENT_PROJECT_VERSION: "8"
+
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: "159.0.0"
 
 targets:
   LuminaCam:
@@ -24,6 +29,8 @@ targets:
       - path: LuminaCam
         excludes:
           - "**/*.md"
+    dependencies:
+      - package: WebRTC
     info:
       path: LuminaCam/Info.plist
       properties:
