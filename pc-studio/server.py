@@ -545,9 +545,11 @@ class LuminaStudioCore:
                 pass
 
     def _push_av_frame(self, av_frame: Any) -> None:
-        """Zero-blocking atomic handoff from hardware HEVC decoder to decoupled AI/Output thread."""
+        """Detach frame from hardware AMF buffer pool (prevents 0xC0000005 on codec reset) and hand off to decoupled output thread."""
+        nv12 = av_frame.to_ndarray(format="nv12")
+        safe_frame = av.VideoFrame.from_ndarray(nv12, format="nv12")
         with self._output_lock:
-            self._pending_decoded_frame = av_frame
+            self._pending_decoded_frame = safe_frame
         self._output_event.set()
 
     def _push_frame(self, rgb: np.ndarray, jpeg_quality: int = 82) -> None:
@@ -675,7 +677,8 @@ class LuminaStudioCore:
                 t0 = time.monotonic()
                 wait_for_keyframe = True
                 last_kf_req = 0.0
-                last_param_prefix = b""
+                decoded_frames = None
+                frame = None
 
                 while not self._stop_event.is_set() and not reader_stop.is_set():
                     with q_cond:
@@ -686,10 +689,11 @@ class LuminaStudioCore:
                         payload, is_keyframe, frame_codec = packet_q.popleft()
 
                     if frame_codec != current_codec_name:
+                        decoded_frames = None
+                        frame = None
                         current_codec_name = frame_codec
                         self.active_codec = frame_codec
                         codec = _make_decoder(current_codec_name)
-                        last_param_prefix = b""
                         wait_for_keyframe = True
                         self.send_control({"action": "request_keyframe"})
                         self.notify_ui()
@@ -712,13 +716,12 @@ class LuminaStudioCore:
                             continue
                         wait_for_keyframe = False
 
-                    # Recreate hardware AMF decoder safely whenever SPS/VPS changes (resolution/lens switch)
-                    if is_keyframe:
-                        param_prefix = payload[:64]
-                        if self._reset_decoder_flag or (last_param_prefix and param_prefix != last_param_prefix):
-                            self._reset_decoder_flag = False
-                            codec = _make_decoder(current_codec_name)
-                        last_param_prefix = param_prefix
+                    # Recreate hardware AMF decoder ONLY on explicit resolution/lens/codec switch (after releasing all frames!)
+                    if is_keyframe and self._reset_decoder_flag:
+                        self._reset_decoder_flag = False
+                        decoded_frames = None
+                        frame = None
+                        codec = _make_decoder(current_codec_name)
 
                     bytes_acc += len(payload)
                     try:
@@ -727,9 +730,14 @@ class LuminaStudioCore:
                         for frame in decoded_frames:
                             self._push_av_frame(frame)
                             frames += 1
+                        decoded_frames = None
+                        frame = None
                     except Exception:
+                        decoded_frames = None
+                        frame = None
                         # Any corrupt/missing-reference packet -> resync on next clean IDR (zero ghosting!)
                         wait_for_keyframe = True
+                        self._reset_decoder_flag = True
                         self.send_control({"action": "request_keyframe"})
                         continue
 
