@@ -65,6 +65,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "torchLevel": 0.0,
     "stealthMode": False,
     "showGrid": False,
+    "pcDenoise": "medium",
 }
 
 
@@ -145,6 +146,11 @@ class LuminaStudioCore:
         self._mjpeg_enc: Any = None
         self._mjpeg_enc_size = (0, 0)
         self._mjpeg_pts = 0
+        self._denoise_graph: Any = None
+        self._denoise_src: Any = None
+        self._denoise_sink: Any = None
+        self._denoise_key: Any = None
+        self._denoise_pts = 0
 
         self.pc_fps = 0.0
         self.pc_bitrate_mbps = 0.0
@@ -411,8 +417,53 @@ class LuminaStudioCore:
             except Exception:
                 pass
 
+    def _apply_pc_denoise(self, av_frame: Any) -> Optional[Any]:
+        mode = str(self.settings.get("pcDenoise", "medium"))
+        if mode == "off":
+            self._denoise_graph = None
+            self._denoise_key = None
+            return av_frame
+        presets = {
+            "light": "0a=0.02:0b=0.04:1a=0.02:1b=0.04:2a=0.02:2b=0.04:s=5",
+            "medium": "0a=0.04:0b=0.08:1a=0.04:1b=0.08:2a=0.04:2b=0.08:s=5",
+            "strong": "0a=0.07:0b=0.14:1a=0.07:1b=0.14:2a=0.07:2b=0.14:s=7",
+        }
+        args = presets.get(mode)
+        if not args:
+            return av_frame
+        fmt_name = av_frame.format.name
+        key = (av_frame.width, av_frame.height, fmt_name, mode)
+        try:
+            if self._denoise_graph is None or self._denoise_key != key:
+                g = av.filter.Graph()
+                src = g.add_buffer(width=av_frame.width, height=av_frame.height, format=fmt_name, time_base="1/60")
+                flt = g.add("atadenoise", args)
+                sink = g.add("buffersink")
+                src.link_to(flt)
+                flt.link_to(sink)
+                g.configure()
+                self._denoise_graph = g
+                self._denoise_src = src
+                self._denoise_sink = sink
+                self._denoise_key = key
+                self._denoise_pts = 0
+            self._denoise_pts += 1
+            av_frame.pts = self._denoise_pts
+            self._denoise_src.push(av_frame)
+            return self._denoise_sink.pull()
+        except av.BlockingIOError:
+            return None
+        except Exception:
+            self._denoise_graph = None
+            self._denoise_key = None
+            return av_frame
+
     def _push_av_frame(self, av_frame: Any) -> None:
-        """Ultra-fast non-blocking frame handoff from H.264 decoder to VirtualCam and Preview thread."""
+        """Ultra-fast non-blocking frame handoff from H.264 decoder to Denoiser, VirtualCam, and Preview thread."""
+        clean_frame = self._apply_pc_denoise(av_frame)
+        if clean_frame is None:
+            return
+        av_frame = clean_frame
         w, h = av_frame.width, av_frame.height
         self.decoded_width = w
         self.decoded_height = h
@@ -638,7 +689,9 @@ class LuminaStudioCore:
                             if msg.get("type") == "telemetry":
                                 self.telemetry = msg
                                 if isinstance(msg.get("settings"), dict):
+                                    keep_denoise = self.settings.get("pcDenoise", "medium")
                                     self.settings.update(msg["settings"])
+                                    self.settings["pcDenoise"] = keep_denoise
                                 self.notify_ui()
                         except Exception:
                             pass
