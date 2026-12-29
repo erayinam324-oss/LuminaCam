@@ -376,18 +376,27 @@
       <!-- TAB 3: COLOR & PRESETS -->
       <div id="tab-color" class="tab-content">
         <div class="section">
-          <h4 class="section-title">Karıncalanma Giderici (PC Canlı Denoise)</h4>
+          <h4 class="section-title">Netlik & Karıncalanma Giderici (PC)</h4>
           <div class="row">
-            <label>Seviye (0 FPS kaybı)</label>
+            <label>Karıncalanma</label>
             <div class="pill-group" id="denoisePills">
               <button class="pill" data-val="off" onclick="setDenoise('off')">Kapalı</button>
-              <button class="pill" data-val="light" onclick="setDenoise('light')">Hafif</button>
-              <button class="pill active" data-val="medium" onclick="setDenoise('medium')">Orta</button>
+              <button class="pill active" data-val="light" onclick="setDenoise('light')">Hafif</button>
+              <button class="pill" data-val="medium" onclick="setDenoise('medium')">Orta</button>
               <button class="pill" data-val="strong" onclick="setDenoise('strong')">Güçlü</button>
             </div>
           </div>
+          <div class="row">
+            <label>Keskinlik (CAS)</label>
+            <div class="pill-group" id="sharpenPills">
+              <button class="pill" data-val="off" onclick="setSharpen('off')">Kapalı</button>
+              <button class="pill" data-val="light" onclick="setSharpen('light')">Hafif</button>
+              <button class="pill active" data-val="medium" onclick="setSharpen('medium')">Orta</button>
+              <button class="pill" data-val="strong" onclick="setSharpen('strong')">Güçlü</button>
+            </div>
+          </div>
           <p style="color:var(--muted); margin:4px 0 0 0; font-size:11px; line-height:1.4;">
-            Loş odadaki dijital karıncalanmayı gerçek zamanlı temizler; hareketli kenarları korur.
+            Hafif gürültü temizleme + CAS keskinleştirme yüz detaylarını koruyarak jilet gibi netlik verir.
           </p>
         </div>
 
@@ -590,6 +599,7 @@ function setFocusMode(val) { setPillActive('focPills', val); pushSetting({ focus
 function setWbMode(val) { setPillActive('wbPills', val); pushSetting({ whiteBalanceMode: val }); }
 function setColorPreset(val) { setPillActive('colorPresets', val); pushSetting({ colorPreset: val }); }
 function setDenoise(val) { setPillActive('denoisePills', val); pushSetting({ pcDenoise: val }); }
+function setSharpen(val) { setPillActive('sharpenPills', val); pushSetting({ pcSharpen: val }); }
 function toggleStealth() {
   const next = !state.settings.stealthMode;
   document.getElementById('cStealth').checked = next;
@@ -659,7 +669,8 @@ function syncUI(data) {
   setPillActive('focPills', s.focusMode || 'auto');
   setPillActive('wbPills', s.whiteBalanceMode || 'auto');
   setPillActive('colorPresets', s.colorPreset || 'natural');
-  setPillActive('denoisePills', s.pcDenoise || 'medium');
+  setPillActive('denoisePills', s.pcDenoise || 'light');
+  setPillActive('sharpenPills', s.pcSharpen || 'medium');
 
   document.getElementById('cMirror').checked = !!s.mirror;
   document.getElementById('cFlipV').checked = !!s.flipVertical;
